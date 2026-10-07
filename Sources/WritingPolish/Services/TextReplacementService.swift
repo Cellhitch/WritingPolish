@@ -83,8 +83,6 @@ enum TextReplacementService {
         }
 
         sendPasteKeystroke(to: context.appProcessIdentifier)
-        replacementPause(0.35)
-        sendPasteKeystroke(to: context.appProcessIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             restorePasteboardOnMain(pasteboard, previousString: previousString)
@@ -137,6 +135,11 @@ enum TextReplacementService {
             return true
         }
 
+        if outlookTextAlreadyReplaced(composeElement: composeElement, original: original, replacement: replacement) {
+            NSLog("WritingPolish: Outlook replacement already present after typing; skipping fallbacks to avoid duplicate input")
+            return true
+        }
+
         if replaceOutlookViaPaste(
             composeElement: composeElement,
             processIdentifier: pid,
@@ -145,6 +148,11 @@ enum TextReplacementService {
             storedRange: storedRange
         ) {
             NSLog("WritingPolish: Outlook replace succeeded via paste")
+            return true
+        }
+
+        if outlookTextAlreadyReplaced(composeElement: composeElement, original: original, replacement: replacement) {
+            NSLog("WritingPolish: Outlook replacement already present after paste; skipping fallbacks to avoid duplicate input")
             return true
         }
 
@@ -160,6 +168,25 @@ enum TextReplacementService {
 
         NSLog("WritingPolish: Outlook replace failed — could not update only the selected range")
         return false
+    }
+
+    /// A slow-to-update compose body can fail verification even though the text landed.
+    /// Retrying with another insertion method in that case is what produced doubled text.
+    private static func outlookTextAlreadyReplaced(
+        composeElement: AXUIElement,
+        original: String,
+        replacement: String
+    ) -> Bool {
+        replacementPause(0.25)
+        guard let value = copyAttribute(kAXValueAttribute as CFString, from: composeElement) as? String else {
+            return false
+        }
+        guard SelectionTextMatching.valueContainsReplacement(value, replacement: replacement) else {
+            return false
+        }
+        let originalStillPresent = SelectionTextMatching.findOriginalRange(in: value, original: original) != nil
+        let replacementContainsOriginal = SelectionTextMatching.valueContainsReplacement(replacement, replacement: original)
+        return !originalStillPresent || replacementContainsOriginal
     }
 
     private static func prepareOutlookComposeFocus(
@@ -251,8 +278,6 @@ enum TextReplacementService {
         }
 
         replacementPause(0.10)
-        sendPasteKeystroke(to: processIdentifier)
-        replacementPause(0.12)
         sendPasteKeystroke(to: processIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
@@ -550,11 +575,6 @@ enum TextReplacementService {
         replacementPause(0.06)
         sendPasteKeystroke(to: context.appProcessIdentifier)
 
-        if isBrowser(context) {
-            replacementPause(0.45)
-            sendPasteKeystroke(to: context.appProcessIdentifier)
-        }
-
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
             restorePasteboardOnMain(pasteboard, previousString: previousString)
             logger.info("Paste fallback restored pasteboard")
@@ -788,7 +808,6 @@ enum TextReplacementService {
             if (selection && selection.rangeCount > 0 && normalize(selection.toString()) === originalNormalized) {
               root.focus();
               if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                dispatchInput(root, win);
                 return true;
               }
               const range = selection.getRangeAt(0);
@@ -813,7 +832,6 @@ enum TextReplacementService {
                 selection.removeAllRanges();
                 selection.addRange(range);
                 if (doc.execCommand("insertText", false, replacement)) {
-                  dispatchInput(root, win);
                   return true;
                 }
               }
@@ -836,7 +854,6 @@ enum TextReplacementService {
                   selection.addRange(domRange);
                 }
                 if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  dispatchInput(root, win);
                   return true;
                 }
                 node.nodeValue = node.nodeValue.slice(0, range.start) + replacement + node.nodeValue.slice(range.end);
@@ -857,7 +874,6 @@ enum TextReplacementService {
                 selection.removeAllRanges();
                 selection.addRange(range);
                 if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  dispatchInput(root, win);
                   return true;
                 }
               }
