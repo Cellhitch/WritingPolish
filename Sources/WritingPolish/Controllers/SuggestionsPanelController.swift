@@ -1,6 +1,29 @@
 import AppKit
 import SwiftUI
 
+// Borderless non-activating panels don't become key by default,
+// which prevents SwiftUI buttons from receiving clicks.
+private final class ClickablePanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+// NSHostingView subclass that accepts first mouse so clicks register
+// even when the panel isn't key window.
+private final class FirstMouseHostingView<Content: View>: NSHostingView<Content> {
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+    override var acceptsFirstResponder: Bool { true }
+    override func mouseDown(with event: NSEvent) {
+        // When shown as a non-activating panel over another app (e.g. Outlook),
+        // we need to explicitly activate ourselves so the SwiftUI responder chain
+        // for buttons works. We will immediately re-activate the target app
+        // later during the Replace flow.
+        NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        super.mouseDown(with: event)
+    }
+}
+
 final class SuggestionPanelModel: ObservableObject {
     @Published var originalText: String = ""
     @Published var appName: String = ""
@@ -8,25 +31,29 @@ final class SuggestionPanelModel: ObservableObject {
     @Published var suggestions: [String] = []
     @Published var errorMessage: String?
     @Published var panelSize: CGSize = SuggestionsPanelController.Layout.loadingSize
+    @Published var selectedSuggestionIndex: Int?
 }
 
 final class SuggestionsPanelController {
     enum Layout {
         static let width: CGFloat = 560
-        static let minHeight: CGFloat = 220
-        static let loadingSize = CGSize(width: width, height: 220)
+        static let minHeight: CGFloat = 230
+        static let loadingSize = CGSize(width: width, height: 200)
         static let screenMargin: CGFloat = 16
     }
 
     var onUse: ((String) -> Void)?
     var onCopy: ((String) -> Void)?
+    var onRetry: ((SelectionContext) -> Void)?
+    var onOpenSettings: (() -> Void)?
     private(set) var context: SelectionContext?
 
     private let panel: NSPanel
     private let model = SuggestionPanelModel()
+    private var keyboardMonitor: Any?
 
     init() {
-        panel = NSPanel(
+        panel = ClickablePanel(
             contentRect: NSRect(origin: .zero, size: Layout.loadingSize),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
@@ -39,7 +66,7 @@ final class SuggestionsPanelController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        panel.contentView = NSHostingView(
+        panel.contentView = FirstMouseHostingView(
             rootView: SuggestionsPanelView(
                 model: model,
                 onUse: { [weak self] suggestion in
@@ -47,6 +74,15 @@ final class SuggestionsPanelController {
                 },
                 onCopy: { [weak self] suggestion in
                     self?.onCopy?(suggestion)
+                },
+                onRetry: { [weak self] in
+                    guard let self, let context = self.context else {
+                        return
+                    }
+                    self.onRetry?(context)
+                },
+                onOpenSettings: { [weak self] in
+                    self?.onOpenSettings?()
                 },
                 onClose: { [weak self] in
                     self?.close()
@@ -57,29 +93,34 @@ final class SuggestionsPanelController {
 
     func showLoading(for context: SelectionContext) {
         self.context = context
-        model.originalText = context.text
+        model.originalText = context.text.trimmingCharacters(in: .whitespacesAndNewlines)
         model.appName = context.appName
         model.isLoading = true
         model.suggestions = []
         model.errorMessage = nil
+        model.selectedSuggestionIndex = nil
         model.panelSize = Layout.loadingSize
         showNearMouse(context.mouseLocation, size: model.panelSize)
     }
 
     func showSuggestions(_ suggestions: [String]) {
+        let visibleSuggestions = Array(suggestions.prefix(2))
         model.isLoading = false
         model.errorMessage = nil
-        model.suggestions = suggestions
+        model.suggestions = visibleSuggestions
+        model.selectedSuggestionIndex = nil
 
         let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
-        model.panelSize = preferredPanelSize(for: suggestions, near: mouse)
+        model.panelSize = preferredPanelSize(for: visibleSuggestions, near: mouse)
         showNearMouse(mouse, size: model.panelSize)
+        installKeyboardMonitor()
     }
 
     func showError(_ message: String) {
         model.isLoading = false
         model.suggestions = []
         model.errorMessage = message
+        model.selectedSuggestionIndex = nil
 
         let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
         model.panelSize = preferredPanelSize(forError: message, near: mouse)
@@ -87,8 +128,44 @@ final class SuggestionsPanelController {
     }
 
     func close() {
+        removeKeyboardMonitor()
         panel.orderOut(nil)
         context = nil
+    }
+
+    private func installKeyboardMonitor() {
+        removeKeyboardMonitor()
+        keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+            guard let self, !model.suggestions.isEmpty else {
+                return event
+            }
+
+            let digits = CharacterSet.decimalDigits
+            guard let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first,
+                  digits.contains(scalar) else {
+                if event.keyCode == 53 {
+                    close()
+                    return nil
+                }
+                return event
+            }
+
+            let index = Int(String(scalar))! - 1
+            guard model.suggestions.indices.contains(index) else {
+                return event
+            }
+
+            NSLog("WritingPolish: keyboard shortcut %d fired", index + 1)
+            onUse?(model.suggestions[index])
+            return nil
+        }
+    }
+
+    private func removeKeyboardMonitor() {
+        if let keyboardMonitor {
+            NSEvent.removeMonitor(keyboardMonitor)
+            self.keyboardMonitor = nil
+        }
     }
 
     private func showNearMouse(_ mouse: NSPoint, size: NSSize) {
@@ -109,20 +186,22 @@ final class SuggestionsPanelController {
             NSRect(x: x, y: y, width: size.width, height: size.height),
             display: true
         )
-        panel.orderFrontRegardless()
+        // Force the panel to become key so that SwiftUI buttons inside it can receive clicks.
+        // This is necessary because the panel uses .nonactivatingPanel style.
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func preferredPanelSize(for suggestions: [String], near mouse: NSPoint) -> CGSize {
         let screenHeight = visibleFrame(containing: mouse).height
         let maxHeight = max(Layout.minHeight, screenHeight - (Layout.screenMargin * 2))
-        let textWidth = Layout.width - 72
+        let textWidth = Layout.width - 54
 
         let rowsHeight = suggestions.reduce(CGFloat.zero) { total, suggestion in
             total + estimatedTextHeight(suggestion, width: textWidth)
-                + 74
+                + 94
         }
         let interRowSpacing = CGFloat(max(0, suggestions.count - 1)) * 10
-        let desiredHeight = 32 + 36 + 14 + rowsHeight + interRowSpacing
+        let desiredHeight = 52 + rowsHeight + interRowSpacing + 22
 
         return CGSize(
             width: Layout.width,
@@ -133,7 +212,7 @@ final class SuggestionsPanelController {
     private func preferredPanelSize(forError message: String, near mouse: NSPoint) -> CGSize {
         let screenHeight = visibleFrame(containing: mouse).height
         let maxHeight = max(Layout.minHeight, screenHeight - (Layout.screenMargin * 2))
-        let desiredHeight = 32 + 36 + 14 + estimatedTextHeight(message, width: Layout.width - 64) + 24
+        let desiredHeight = 82 + estimatedTextHeight(message, width: Layout.width - 64) + 42
 
         return CGSize(
             width: Layout.width,
@@ -150,7 +229,7 @@ final class SuggestionsPanelController {
     private func estimatedTextHeight(_ text: String, width: CGFloat) -> CGFloat {
         let attributed = NSAttributedString(
             string: text.isEmpty ? " " : text,
-            attributes: [.font: NSFont.systemFont(ofSize: NSFont.systemFontSize)]
+            attributes: [.font: NSFont.systemFont(ofSize: 14)]
         )
         let rect = attributed.boundingRect(
             with: NSSize(width: width, height: .greatestFiniteMagnitude),

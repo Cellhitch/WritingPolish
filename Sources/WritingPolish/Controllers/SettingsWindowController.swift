@@ -16,6 +16,7 @@ final class SettingsWindowController {
             backing: .buffered,
             defer: false
         )
+        window.setContentSize(NSSize(width: 560, height: 580))
         window.title = "WritingPolish Settings"
         window.center()
         window.isReleasedWhenClosed = false

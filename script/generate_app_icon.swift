@@ -59,6 +59,16 @@ func drawSparkle(center: Point, radius: CGFloat, fill: NSColor, longRatio: CGFlo
     path.fill()
 }
 
+func strokeLine(from start: Point, to end: Point, width: CGFloat, color: NSColor) {
+    let line = NSBezierPath()
+    line.lineCapStyle = .round
+    line.move(to: start.nsPoint)
+    line.line(to: end.nsPoint)
+    line.lineWidth = width
+    color.setStroke()
+    line.stroke()
+}
+
 func drawIcon(size: CGFloat) -> NSImage {
     let image = NSImage(size: NSSize(width: size, height: size))
     image.lockFocus()
@@ -72,100 +82,108 @@ func drawIcon(size: CGFloat) -> NSImage {
     iconShape.addClip()
 
     NSGradient(colors: [
-        color(0x6177ff),
-        color(0x48cfe0),
-        color(0xffcf8a)
-    ])?.draw(in: canvas, angle: -42)
+        color(0xfbfdff),
+        color(0xf0fbff),
+        color(0xf5fff2)
+    ])?.draw(in: canvas, angle: -35)
 
-    color(0xffffff, alpha: 0.20).setFill()
-    NSBezierPath(ovalIn: rect(size, -0.10, 0.54, 0.52, 0.52)).fill()
-    color(0x1744a3, alpha: 0.13).setFill()
-    NSBezierPath(ovalIn: rect(size, 0.48, -0.18, 0.62, 0.62)).fill()
+    color(0x1dc6d3, alpha: 0.14).setFill()
+    NSBezierPath(ovalIn: rect(size, -0.02, 0.50, 0.58, 0.52)).fill()
+    color(0x65da4f, alpha: 0.13).setFill()
+    NSBezierPath(ovalIn: rect(size, 0.45, -0.05, 0.56, 0.50)).fill()
+    color(0xffffff, alpha: 0.68).setFill()
+    roundedRect(size, 0.075, 0.075, 0.85, 0.85, 0.19).fill()
 
-    let pagePath = roundedRect(size, 0.24, 0.20, 0.52, 0.58, 0.065)
+    color(0x5f758c, alpha: 0.18).setStroke()
+    iconShape.lineWidth = max(1, size * 0.006)
+    iconShape.stroke()
+
+    let backShadow = NSShadow()
+    backShadow.shadowColor = color(0x15344d, alpha: 0.13)
+    backShadow.shadowBlurRadius = size * 0.035
+    backShadow.shadowOffset = NSSize(width: 0, height: -size * 0.012)
+    backShadow.set()
+
+    let backPage = roundedRect(size, 0.20, 0.29, 0.42, 0.48, 0.060)
+    color(0xd7f7ff, alpha: 0.72).setFill()
+    backPage.fill()
+
+    let middlePage = roundedRect(size, 0.27, 0.25, 0.42, 0.52, 0.060)
+    color(0xbff2fb, alpha: 0.78).setFill()
+    middlePage.fill()
+    NSShadow().set()
+
+    let pagePath = roundedRect(size, 0.34, 0.22, 0.43, 0.55, 0.064)
     let pageShadow = NSShadow()
-    pageShadow.shadowColor = color(0x113056, alpha: 0.24)
-    pageShadow.shadowBlurRadius = size * 0.045
-    pageShadow.shadowOffset = NSSize(width: 0, height: -size * 0.025)
+    pageShadow.shadowColor = color(0x16324a, alpha: 0.20)
+    pageShadow.shadowBlurRadius = size * 0.050
+    pageShadow.shadowOffset = NSSize(width: 0, height: -size * 0.026)
     pageShadow.set()
-    color(0xffffff, alpha: 0.94).setFill()
+    color(0xffffff, alpha: 0.96).setFill()
     pagePath.fill()
     NSShadow().set()
 
-    color(0xe9f3ff, alpha: 1).setFill()
+    color(0xe9fbff, alpha: 1).setFill()
     let fold = NSBezierPath()
-    fold.move(to: Point(x: size * 0.66, y: size * 0.78).nsPoint)
-    fold.line(to: Point(x: size * 0.76, y: size * 0.68).nsPoint)
-    fold.line(to: Point(x: size * 0.66, y: size * 0.68).nsPoint)
+    fold.move(to: Point(x: size * 0.66, y: size * 0.77).nsPoint)
+    fold.line(to: Point(x: size * 0.77, y: size * 0.66).nsPoint)
+    fold.line(to: Point(x: size * 0.66, y: size * 0.66).nsPoint)
     fold.close()
     fold.fill()
 
-    color(0x7085a8, alpha: 0.46).setStroke()
-    for y in [0.61, 0.52, 0.43] as [CGFloat] {
-        let line = NSBezierPath()
-        line.lineCapStyle = .round
-        line.move(to: Point(x: size * 0.33, y: size * y).nsPoint)
-        line.line(to: Point(x: size * 0.62, y: size * y).nsPoint)
-        line.lineWidth = max(1.2, size * 0.018)
-        line.stroke()
-    }
+    strokeLine(
+        from: Point(x: size * 0.43, y: size * 0.62),
+        to: Point(x: size * 0.64, y: size * 0.62),
+        width: max(1.2, size * 0.017),
+        color: color(0x7d8da2, alpha: 0.34)
+    )
+    strokeLine(
+        from: Point(x: size * 0.43, y: size * 0.53),
+        to: Point(x: size * 0.60, y: size * 0.53),
+        width: max(1.2, size * 0.017),
+        color: color(0x7d8da2, alpha: 0.30)
+    )
+    strokeLine(
+        from: Point(x: size * 0.43, y: size * 0.44),
+        to: Point(x: size * 0.58, y: size * 0.44),
+        width: max(1.5, size * 0.021),
+        color: color(0x48dc86, alpha: 0.92)
+    )
+    strokeLine(
+        from: Point(x: size * 0.43, y: size * 0.35),
+        to: Point(x: size * 0.53, y: size * 0.35),
+        width: max(1.2, size * 0.017),
+        color: color(0x7d8da2, alpha: 0.24)
+    )
 
-    let penStart = Point(x: size * 0.30, y: size * 0.28)
-    let penTip = Point(x: size * 0.72, y: size * 0.64)
-    let vector = penTip - penStart
-    let length = max(1, hypot(vector.x, vector.y))
-    let unit = Point(x: vector.x / length, y: vector.y / length)
-    let normal = Point(x: -unit.y, y: unit.x)
-    let nibBase = penTip - unit * (size * 0.15)
+    let badgeRect = rect(size, 0.62, 0.30, 0.235, 0.235)
+    let badgeShadow = NSShadow()
+    badgeShadow.shadowColor = color(0x164a24, alpha: 0.20)
+    badgeShadow.shadowBlurRadius = size * 0.035
+    badgeShadow.shadowOffset = NSSize(width: 0, height: -size * 0.016)
+    badgeShadow.set()
 
-    let penShadow = NSShadow()
-    penShadow.shadowColor = color(0x0a1f38, alpha: 0.28)
-    penShadow.shadowBlurRadius = size * 0.025
-    penShadow.shadowOffset = NSSize(width: 0, height: -size * 0.014)
-    penShadow.set()
+    color(0xffffff, alpha: 0.94).setFill()
+    NSBezierPath(ovalIn: badgeRect.insetBy(dx: -size * 0.020, dy: -size * 0.020)).fill()
 
-    let body = NSBezierPath()
-    body.lineCapStyle = .round
-    body.move(to: penStart.nsPoint)
-    body.line(to: nibBase.nsPoint)
-    body.lineWidth = size * 0.082
-    color(0x172b64, alpha: 1).setStroke()
-    body.stroke()
+    NSGradient(colors: [
+        color(0x2fce72),
+        color(0x7dde4d)
+    ])?.draw(in: NSBezierPath(ovalIn: badgeRect), angle: 35)
 
-    let bodyHighlight = NSBezierPath()
-    bodyHighlight.lineCapStyle = .round
-    bodyHighlight.move(to: (penStart + normal * (size * 0.012) + unit * (size * 0.03)).nsPoint)
-    bodyHighlight.line(to: (nibBase + normal * (size * 0.012) - unit * (size * 0.02)).nsPoint)
-    bodyHighlight.lineWidth = size * 0.018
-    color(0xffffff, alpha: 0.24).setStroke()
-    bodyHighlight.stroke()
-
-    let nib = NSBezierPath()
-    nib.move(to: (penTip + unit * (size * 0.025)).nsPoint)
-    nib.line(to: (nibBase + normal * (size * 0.062)).nsPoint)
-    nib.line(to: (nibBase - unit * (size * 0.03)).nsPoint)
-    nib.line(to: (nibBase - normal * (size * 0.062)).nsPoint)
-    nib.close()
-    color(0xfffbef, alpha: 1).setFill()
-    color(0x172b64, alpha: 0.95).setStroke()
-    nib.lineWidth = max(1.5, size * 0.012)
-    nib.fill()
-    nib.stroke()
-
-    let slit = NSBezierPath()
-    slit.lineCapStyle = .round
-    slit.move(to: (nibBase - unit * (size * 0.012)).nsPoint)
-    slit.line(to: (penTip - unit * (size * 0.025)).nsPoint)
-    slit.lineWidth = max(1, size * 0.01)
-    color(0x172b64, alpha: 0.86).setStroke()
-    slit.stroke()
-    color(0x172b64, alpha: 0.86).setFill()
-    NSBezierPath(ovalIn: NSRect(x: nibBase.x - size * 0.017, y: nibBase.y - size * 0.017, width: size * 0.034, height: size * 0.034)).fill()
+    let check = NSBezierPath()
+    check.lineCapStyle = .round
+    check.lineJoinStyle = .round
+    check.move(to: Point(x: size * 0.680, y: size * 0.425).nsPoint)
+    check.line(to: Point(x: size * 0.718, y: size * 0.388).nsPoint)
+    check.line(to: Point(x: size * 0.795, y: size * 0.492).nsPoint)
+    check.lineWidth = size * 0.029
+    color(0xffffff, alpha: 0.98).setStroke()
+    check.stroke()
     NSShadow().set()
 
-    drawSparkle(center: Point(x: size * 0.26, y: size * 0.80), radius: size * 0.055, fill: color(0xffffff, alpha: 0.96), longRatio: 1.12)
-    drawSparkle(center: Point(x: size * 0.77, y: size * 0.76), radius: size * 0.032, fill: color(0xfff0a8, alpha: 0.98), longRatio: 1.0)
-    drawSparkle(center: Point(x: size * 0.20, y: size * 0.38), radius: size * 0.026, fill: color(0xdaf9ff, alpha: 0.90), longRatio: 1.0)
+    drawSparkle(center: Point(x: size * 0.80, y: size * 0.73), radius: size * 0.032, fill: color(0x7ada4f, alpha: 0.96), longRatio: 1.0)
+    drawSparkle(center: Point(x: size * 0.23, y: size * 0.34), radius: size * 0.030, fill: color(0x19c5d2, alpha: 0.86), longRatio: 1.0)
 
     image.unlockFocus()
     return image

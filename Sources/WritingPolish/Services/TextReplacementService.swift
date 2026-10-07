@@ -7,16 +7,506 @@ enum TextReplacementService {
     private static let logger = Logger(subsystem: "com.hitch.WritingPolish", category: "replacement")
     private static var automationPermissionRetryAfterByBundleIdentifier: [String: Date] = [:]
 
+    private static func replacementPause(_ interval: TimeInterval) {
+        guard interval > 0 else { return }
+        usleep(useconds_t(interval * 1_000_000))
+    }
+
     static func replaceSelection(in context: SelectionContext, with replacement: String) -> Bool {
+        if context.appName.lowercased().contains("outlook") {
+            return replaceOutlookComposeText(in: context, with: replacement)
+        }
+
+        if isChromiumBrowser(context) {
+            return replaceChromiumSelection(in: context, with: replacement)
+        }
+
         if setSelectedTextDirectly(in: context, replacement: replacement) {
             return true
         }
 
-        if isChromiumBrowser(context) {
-            return replaceChromeSelectionViaJavaScript(in: context, replacement: replacement)
+        return pasteReplacement(into: context, replacement: replacement)
+    }
+
+    private static func replaceChromiumSelection(in context: SelectionContext, with replacement: String) -> Bool {
+        activateOriginalApp(context)
+        _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 1.2)
+        replacementPause(0.20)
+
+        // Prefer JavaScript: Services / LLM wait usually clears Chrome's live selection,
+        // so paste alone often inserts nowhere useful while still reporting success.
+        if replaceChromeSelectionViaJavaScript(in: context, replacement: replacement) {
+            NSLog("WritingPolish: Chrome replace succeeded via JavaScript")
+            return true
         }
 
-        return pasteReplacement(into: context, replacement: replacement)
+        // Second JS attempt after another activate — Gmail/Outlook Web can be slow to focus.
+        activateOriginalApp(context)
+        _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
+        replacementPause(0.25)
+        if replaceChromeSelectionViaJavaScript(in: context, replacement: replacement) {
+            NSLog("WritingPolish: Chrome replace succeeded via JavaScript (retry)")
+            return true
+        }
+
+        if replaceChromiumViaPaste(in: context, replacement: replacement) {
+            NSLog("WritingPolish: Chrome replace succeeded via paste")
+            return true
+        }
+
+        NSLog("WritingPolish: Chrome replace failed")
+        return false
+    }
+
+    private static func replaceChromiumViaPaste(in context: SelectionContext, replacement: String) -> Bool {
+        // Without a live selection range, Cmd+V usually pastes at the caret (or nowhere).
+        // Only use paste when we still have a selection range from AX, or after JS re-select.
+        let hasStoredRange = (context.selectedTextRange?.length ?? 0) > 0
+        if !hasStoredRange {
+            // Ask Chrome to re-select the original text, then paste.
+            if !reselectChromeTextViaJavaScript(in: context) {
+                logger.info("Chrome paste skipped — no selection range and JS reselect failed")
+                return false
+            }
+        }
+
+        let pasteboard = NSPasteboard.general
+        let previousString = pasteboard.string(forType: .string)
+        setPasteboardOnMain(pasteboard, string: replacement)
+
+        activateOriginalApp(context)
+        _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
+        replacementPause(0.35)
+        if hasStoredRange {
+            restoreFocusAndSelection(context)
+            replacementPause(0.06)
+        }
+
+        sendPasteKeystroke(to: context.appProcessIdentifier)
+        replacementPause(0.35)
+        sendPasteKeystroke(to: context.appProcessIdentifier)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            restorePasteboardOnMain(pasteboard, previousString: previousString)
+        }
+
+        // Best-effort: verify via JS that original is gone / replacement present.
+        replacementPause(0.2)
+        if chromePageContainsText(in: context, text: replacement) {
+            return true
+        }
+        if !chromePageContainsText(in: context, text: context.text) {
+            // Original gone — likely replaced even if we can't find the new string exactly.
+            return true
+        }
+
+        logger.info("Chrome paste did not verify replacement in page")
+        return false
+    }
+
+    /// Outlook clears live selection once WritingPolish becomes active. Only replace the
+    /// selected range via AXSelectedText so the rest of the email keeps its formatting.
+    private static func replaceOutlookComposeText(in context: SelectionContext, with replacement: String) -> Bool {
+        guard let composeElement = resolveOutlookComposeElement(
+            appProcessIdentifier: context.appProcessIdentifier,
+            originalText: context.text,
+            fallback: context.focusedElement
+        ) else {
+            NSLog("WritingPolish: Outlook replace failed — compose element not found")
+            return false
+        }
+
+        prepareOutlookComposeFocus(
+            processIdentifier: context.appProcessIdentifier,
+            composeElement: composeElement,
+            selectionBounds: context.selectedTextBounds
+        )
+
+        let original = context.text
+        let pid = context.appProcessIdentifier
+        let storedRange = context.selectedTextRange
+
+        if replaceOutlookViaUnicodeTyping(
+            composeElement: composeElement,
+            processIdentifier: pid,
+            original: original,
+            replacement: replacement,
+            storedRange: storedRange
+        ) {
+            NSLog("WritingPolish: Outlook replace succeeded via unicode typing")
+            return true
+        }
+
+        if replaceOutlookViaPaste(
+            composeElement: composeElement,
+            processIdentifier: pid,
+            original: original,
+            replacement: replacement,
+            storedRange: storedRange
+        ) {
+            NSLog("WritingPolish: Outlook replace succeeded via paste")
+            return true
+        }
+
+        if replaceOutlookViaValueSubstring(
+            composeElement: composeElement,
+            original: original,
+            replacement: replacement,
+            storedRange: storedRange
+        ) {
+            NSLog("WritingPolish: Outlook replace succeeded via AXValue fallback (format may change)")
+            return true
+        }
+
+        NSLog("WritingPolish: Outlook replace failed — could not update only the selected range")
+        return false
+    }
+
+    private static func prepareOutlookComposeFocus(
+        processIdentifier: pid_t,
+        composeElement: AXUIElement,
+        selectionBounds: CGRect?
+    ) {
+        NSRunningApplication(processIdentifier: processIdentifier)?
+            .activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
+        _ = waitForFrontmostApp(processIdentifier: processIdentifier, timeout: 0.9)
+
+        let appElement = AXUIElementCreateApplication(processIdentifier)
+        _ = AXUIElementSetAttributeValue(
+            appElement,
+            kAXFocusedUIElementAttribute as CFString,
+            composeElement
+        )
+        _ = AXUIElementPerformAction(composeElement, kAXRaiseAction as CFString)
+        replacementPause(0.08)
+
+        if let selectionBounds,
+           selectionBounds.width > 1,
+           selectionBounds.height > 1 {
+            clickAtScreenPoint(
+                CGPoint(x: selectionBounds.midX, y: selectionBounds.midY),
+                processIdentifier: processIdentifier
+            )
+            replacementPause(0.08)
+        }
+    }
+
+    private static func waitForFrontmostApp(processIdentifier: pid_t, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if NSWorkspace.shared.frontmostApplication?.processIdentifier == processIdentifier {
+                return true
+            }
+            usleep(30_000)
+        }
+        return NSWorkspace.shared.frontmostApplication?.processIdentifier == processIdentifier
+    }
+
+    private static func replaceOutlookViaUnicodeTyping(
+        composeElement: AXUIElement,
+        processIdentifier: pid_t,
+        original: String,
+        replacement: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        guard restoreOutlookSelectionRange(
+            composeElement: composeElement,
+            original: original,
+            storedRange: storedRange
+        ) else {
+            NSLog("WritingPolish: Outlook typing failed — could not restore selection range")
+            return false
+        }
+
+        replacementPause(0.08)
+        sendUnicodeText(replacement, to: processIdentifier)
+        return outlookReplaceVerifiedWithRetry(
+            composeElement: composeElement,
+            original: original,
+            replacement: replacement,
+            storedRange: storedRange
+        )
+    }
+
+    private static func replaceOutlookViaPaste(
+        composeElement: AXUIElement,
+        processIdentifier: pid_t,
+        original: String,
+        replacement: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        let pasteboard = NSPasteboard.general
+        let previousString = pasteboard.string(forType: .string)
+
+        setPasteboardOnMain(pasteboard, string: replacement)
+
+        guard restoreOutlookSelectionRange(
+            composeElement: composeElement,
+            original: original,
+            storedRange: storedRange
+        ) else {
+            NSLog("WritingPolish: Outlook paste failed — could not restore selection range")
+            restorePasteboardOnMain(pasteboard, previousString: previousString)
+            return false
+        }
+
+        replacementPause(0.10)
+        sendPasteKeystroke(to: processIdentifier)
+        replacementPause(0.12)
+        sendPasteKeystroke(to: processIdentifier)
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
+            restorePasteboardOnMain(pasteboard, previousString: previousString)
+        }
+
+        return outlookReplaceVerifiedWithRetry(
+            composeElement: composeElement,
+            original: original,
+            replacement: replacement,
+            storedRange: storedRange
+        )
+    }
+
+    private static func outlookReplaceVerifiedWithRetry(
+        composeElement: AXUIElement,
+        original: String,
+        replacement: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        for delay in [0.06, 0.12, 0.20] {
+            replacementPause(delay)
+            if outlookReplaceVerified(
+                composeElement: composeElement,
+                original: original,
+                replacement: replacement,
+                storedRange: storedRange
+            ) {
+                return true
+            }
+        }
+        return false
+    }
+
+    private static func setPasteboardOnMain(_ pasteboard: NSPasteboard, string: String) {
+        runOnMainThread {
+            pasteboard.clearContents()
+            pasteboard.setString(string, forType: .string)
+        }
+    }
+
+    private static func restorePasteboardOnMain(_ pasteboard: NSPasteboard, previousString: String?) {
+        runOnMainThread {
+            pasteboard.clearContents()
+            if let previousString {
+                pasteboard.setString(previousString, forType: .string)
+            }
+        }
+    }
+
+    private static func runOnMainThread(_ work: () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.sync(execute: work)
+        }
+    }
+
+    private static func replaceOutlookViaValueSubstring(
+        composeElement: AXUIElement,
+        original: String,
+        replacement: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        guard var value = copyAttribute(kAXValueAttribute as CFString, from: composeElement) as? String else {
+            return false
+        }
+
+        let nsValue = value as NSString
+        let range: NSRange
+        if let storedRange,
+           storedRange.length > 0,
+           storedRange.location + storedRange.length <= nsValue.length {
+            range = NSRange(location: storedRange.location, length: storedRange.length)
+        } else if let found = SelectionTextMatching.findOriginalRange(in: value, original: original) {
+            range = found
+        } else {
+            return false
+        }
+
+        value = nsValue.replacingCharacters(in: range, with: replacement) as String
+        let writeResult = AXUIElementSetAttributeValue(
+            composeElement,
+            kAXValueAttribute as CFString,
+            value as CFTypeRef
+        )
+        guard writeResult == .success else {
+            return false
+        }
+
+        replacementPause(0.08)
+        guard let readback = copyAttribute(kAXValueAttribute as CFString, from: composeElement) as? String else {
+            return false
+        }
+
+        return SelectionTextMatching.valueContainsReplacement(readback, replacement: replacement)
+    }
+
+    private static func restoreOutlookSelectionRange(
+        composeElement: AXUIElement,
+        original: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        if let storedRange,
+           storedRange.length > 0,
+           let rangeValue = cfRangeValue(storedRange) {
+            let result = AXUIElementSetAttributeValue(
+                composeElement,
+                kAXSelectedTextRangeAttribute as CFString,
+                rangeValue
+            )
+            if result == .success {
+                return true
+            }
+        }
+
+        guard let value = copyAttribute(kAXValueAttribute as CFString, from: composeElement) as? String,
+              let range = SelectionTextMatching.findOriginalRange(in: value, original: original),
+              let rangeValue = cfRangeValue(CFRange(location: range.location, length: range.length)) else {
+            return false
+        }
+
+        let result = AXUIElementSetAttributeValue(
+            composeElement,
+            kAXSelectedTextRangeAttribute as CFString,
+            rangeValue
+        )
+        guard result == .success else {
+            return false
+        }
+
+        if let selected = copyAttribute(kAXSelectedTextAttribute as CFString, from: composeElement) as? String {
+            return SelectionTextMatching.selectionTextsMatch(selected, original)
+                || !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+
+        return true
+    }
+
+    private static func outlookReplaceVerified(
+        composeElement: AXUIElement,
+        original: String,
+        replacement: String,
+        storedRange: CFRange?
+    ) -> Bool {
+        if let selectedText = copyAttribute(kAXSelectedTextAttribute as CFString, from: composeElement) as? String,
+           SelectionTextMatching.selectionTextsMatch(selectedText, replacement) {
+            return true
+        }
+
+        guard let value = copyAttribute(kAXValueAttribute as CFString, from: composeElement) as? String else {
+            return false
+        }
+
+        let nsValue = value as NSString
+        guard SelectionTextMatching.valueContainsReplacement(value, replacement: replacement) else {
+            return false
+        }
+
+        if let storedRange,
+           storedRange.location >= 0,
+           storedRange.location < nsValue.length {
+            let sliceLength = min(max(storedRange.length, replacement.count) + 32, nsValue.length - storedRange.location)
+            let slice = nsValue.substring(with: NSRange(location: storedRange.location, length: sliceLength))
+            if SelectionTextMatching.valueContainsReplacement(slice, replacement: replacement),
+               !SelectionTextMatching.selectionTextsMatch(slice, original) {
+                return true
+            }
+        }
+
+        if let range = SelectionTextMatching.findOriginalRange(in: value, original: original) {
+            let sliceLength = min(max(range.length, replacement.count) + 32, nsValue.length - range.location)
+            let slice = nsValue.substring(with: NSRange(location: range.location, length: sliceLength))
+            if SelectionTextMatching.valueContainsReplacement(slice, replacement: replacement) {
+                return true
+            }
+        }
+
+        return !SelectionTextMatching.selectionTextsMatch(value, original)
+    }
+
+    private static func cfRangeValue(_ range: CFRange) -> AXValue? {
+        var mutableRange = range
+        return AXValueCreate(.cfRange, &mutableRange)
+    }
+
+    private static func resolveOutlookComposeElement(
+        appProcessIdentifier: pid_t,
+        originalText: String,
+        fallback: AXUIElement
+    ) -> AXUIElement? {
+        let appElement = AXUIElementCreateApplication(appProcessIdentifier)
+        var candidates: [AXUIElement] = []
+
+        if let windows = copyAttribute(kAXWindowsAttribute as CFString, from: appElement) as? [AXUIElement] {
+            for window in windows {
+                collectOutlookComposeCandidates(in: window, into: &candidates)
+            }
+        } else if let focusedWindow = copyAttribute(kAXFocusedWindowAttribute as CFString, from: appElement),
+                  CFGetTypeID(focusedWindow) == AXUIElementGetTypeID() {
+            collectOutlookComposeCandidates(in: focusedWindow as! AXUIElement, into: &candidates)
+        }
+
+        if candidates.isEmpty {
+            candidates.append(fallback)
+        }
+
+        let matching = candidates.filter { element in
+            guard let value = copyAttribute(kAXValueAttribute as CFString, from: element) as? String else {
+                return false
+            }
+            return SelectionTextMatching.findOriginalRange(in: value, original: originalText) != nil
+        }
+
+        let pool = matching.isEmpty ? candidates : matching
+        let withContent = pool.filter { element in
+            guard let value = copyAttribute(kAXValueAttribute as CFString, from: element) as? String else {
+                return false
+            }
+            return !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let usePool = withContent.isEmpty ? pool : withContent
+
+        if let focused = usePool.first(where: {
+            (copyAttribute(kAXFocusedAttribute as CFString, from: $0) as? Bool) == true
+        }) {
+            return focused
+        }
+
+        return usePool.last ?? fallback
+    }
+
+    private static func collectOutlookComposeCandidates(in root: AXUIElement, into candidates: inout [AXUIElement]) {
+        var queue: [AXUIElement] = [root]
+        var visited = 0
+
+        while !queue.isEmpty {
+            let element = queue.removeFirst()
+            visited += 1
+            guard visited <= 4000 else { break }
+
+            let role = copyAttribute(kAXRoleAttribute as CFString, from: element) as? String ?? ""
+            if role == "AXTextArea" {
+                var selectedTextSettable = false as DarwinBoolean
+                AXUIElementIsAttributeSettable(element, kAXSelectedTextAttribute as CFString, &selectedTextSettable)
+                if selectedTextSettable.boolValue {
+                    candidates.append(element)
+                }
+            }
+
+            if let children = copyAttribute(kAXChildrenAttribute as CFString, from: element) as? [AXUIElement] {
+                queue.append(contentsOf: children)
+            }
+        }
     }
 
     private static func setSelectedTextDirectly(in context: SelectionContext, replacement: String) -> Bool {
@@ -47,33 +537,26 @@ enum TextReplacementService {
 
     private static func pasteReplacement(into context: SelectionContext, replacement: String) -> Bool {
         let pasteboard = NSPasteboard.general
-        let previousItems = pasteboard.pasteboardItems ?? []
-
-        pasteboard.clearContents()
-        pasteboard.setString(replacement, forType: .string)
-        logger.info("Paste fallback prepared app=\(context.appName, privacy: .public) has_range=\(context.selectedTextRange != nil) replacement_len=\(replacement.count)")
+        let previousString = pasteboard.string(forType: .string)
+        setPasteboardOnMain(pasteboard, string: replacement)
+        logger.info("Paste fallback prepared app=\(context.appName, privacy: .public) replacement_len=\(replacement.count)")
 
         activateOriginalApp(context)
+        _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
 
-        let firstPasteDelay = isBrowser(context) ? 0.95 : 0.65
-        DispatchQueue.main.asyncAfter(deadline: .now() + firstPasteDelay) {
-            restoreFocusAndSelection(context)
-            logger.info("Paste fallback sending cmd-v")
-            sendPasteKeystroke()
-        }
+        let pasteDelay: Double = isBrowser(context) ? 0.85 : 0.55
+        replacementPause(pasteDelay)
+        restoreFocusAndSelection(context)
+        replacementPause(0.06)
+        sendPasteKeystroke(to: context.appProcessIdentifier)
 
         if isBrowser(context) {
-            DispatchQueue.main.asyncAfter(deadline: .now() + firstPasteDelay + 0.55) {
-                logger.info("Browser paste fallback sending second cmd-v")
-                sendPasteKeystroke()
-            }
+            replacementPause(0.45)
+            sendPasteKeystroke(to: context.appProcessIdentifier)
         }
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            pasteboard.clearContents()
-            if !previousItems.isEmpty {
-                pasteboard.writeObjects(previousItems)
-            }
+            restorePasteboardOnMain(pasteboard, previousString: previousString)
             logger.info("Paste fallback restored pasteboard")
         }
 
@@ -115,23 +598,51 @@ enum TextReplacementService {
         in context: SelectionContext,
         replacement: String
     ) -> Bool {
+        let status = runChromeJavaScript(
+            in: context,
+            script: chromeReplacementJavaScript(
+                original: context.text,
+                replacement: replacement
+            )
+        )
+        logger.info("Chrome JavaScript replace status=\(status ?? "nil", privacy: .public)")
+        return status == "OK"
+    }
+
+    private static func reselectChromeTextViaJavaScript(in context: SelectionContext) -> Bool {
+        let status = runChromeJavaScript(
+            in: context,
+            script: chromeReselectJavaScript(original: context.text)
+        )
+        logger.info("Chrome JavaScript reselect status=\(status ?? "nil", privacy: .public)")
+        return status == "OK"
+    }
+
+    private static func chromePageContainsText(in context: SelectionContext, text: String) -> Bool {
+        let status = runChromeJavaScript(
+            in: context,
+            script: chromeContainsJavaScript(text: text)
+        )
+        return status == "YES"
+    }
+
+    private static func runChromeJavaScript(
+        in context: SelectionContext,
+        script: String
+    ) -> String? {
         guard let bundleIdentifier = NSRunningApplication(processIdentifier: context.appProcessIdentifier)?
             .bundleIdentifier else {
-            logger.info("Chrome JavaScript replace failed because bundle identifier was unavailable")
-            return false
+            logger.info("Chrome JavaScript failed because bundle identifier was unavailable")
+            return nil
         }
 
         guard requestAutomationPermissionIfNeeded(
             for: bundleIdentifier,
             appName: context.appName
         ) else {
-            return false
+            return nil
         }
 
-        let script = chromeReplacementJavaScript(
-            original: context.text,
-            replacement: replacement
-        )
         let scriptSource = """
         tell application id "\(appleScriptEscaped(bundleIdentifier))"
             if not (exists window 1) then return "NO_WINDOW"
@@ -140,15 +651,18 @@ enum TextReplacementService {
         """
 
         var errorInfo: NSDictionary?
-        guard let result = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorInfo) else {
-            let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "unknown"
-            logger.info("Chrome JavaScript replace failed app=\(context.appName, privacy: .public) error=\(message, privacy: .public)")
-            return false
+        var scriptResult: NSAppleEventDescriptor?
+        runOnMainThread {
+            scriptResult = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorInfo)
         }
 
-        let status = result.stringValue ?? "NO_RESULT"
-        logger.info("Chrome JavaScript replace status=\(status, privacy: .public)")
-        return status == "OK"
+        guard let result = scriptResult else {
+            let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "unknown"
+            logger.info("Chrome JavaScript failed app=\(context.appName, privacy: .public) error=\(message, privacy: .public)")
+            return nil
+        }
+
+        return result.stringValue
     }
 
     private static func requestAutomationPermissionIfNeeded(for bundleIdentifier: String, appName: String) -> Bool {
@@ -188,6 +702,47 @@ enum TextReplacementService {
           const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
           const originalNormalized = normalize(original);
 
+          const findNormalizedRange = (value, needleNormalized) => {
+            const source = String(value || "");
+            if (!needleNormalized) return null;
+            if (source.includes(original)) {
+              const index = source.indexOf(original);
+              return { start: index, end: index + original.length };
+            }
+            const collapsed = source.replace(/\\s+/g, " ");
+            const needle = needleNormalized;
+            const collapsedIndex = collapsed.indexOf(needle);
+            if (collapsedIndex < 0) return null;
+
+            // Map collapsed index back onto the original string.
+            let collapsedPos = 0;
+            let start = -1;
+            let end = -1;
+            for (let i = 0; i < source.length; i += 1) {
+              const ch = source[i];
+              if (/\\s/.test(ch)) {
+                if (collapsedPos < collapsed.length && collapsed[collapsedPos] === " ") {
+                  if (collapsedPos === collapsedIndex && start < 0) start = i;
+                  collapsedPos += 1;
+                  if (start >= 0 && collapsedPos === collapsedIndex + needle.length) {
+                    end = i + 1;
+                    break;
+                  }
+                }
+                while (i + 1 < source.length && /\\s/.test(source[i + 1])) i += 1;
+                continue;
+              }
+              if (collapsedPos === collapsedIndex && start < 0) start = i;
+              collapsedPos += 1;
+              if (start >= 0 && collapsedPos === collapsedIndex + needle.length) {
+                end = i + 1;
+                break;
+              }
+            }
+            if (start >= 0 && end > start) return { start, end };
+            return null;
+          };
+
           const dispatchInput = (element, win) => {
             try {
               element.dispatchEvent(new win.InputEvent("input", {
@@ -215,10 +770,10 @@ enum TextReplacementService {
               }
             }
 
-            const exactIndex = element.value.indexOf(original);
-            if (exactIndex >= 0) {
+            const range = findNormalizedRange(element.value, originalNormalized);
+            if (range) {
               element.focus();
-              element.setRangeText(replacement, exactIndex, exactIndex + original.length, "end");
+              element.setRangeText(replacement, range.start, range.end, "end");
               dispatchInput(element, win);
               return true;
             }
@@ -248,26 +803,65 @@ enum TextReplacementService {
               return true;
             }
 
+            // Prefer whole-root text replace when the editable contains the original once.
+            const rootText = root.innerText || root.textContent || "";
+            if (normalize(rootText) === originalNormalized) {
+              root.focus();
+              if (doc.execCommand && selection) {
+                const range = doc.createRange();
+                range.selectNodeContents(root);
+                selection.removeAllRanges();
+                selection.addRange(range);
+                if (doc.execCommand("insertText", false, replacement)) {
+                  dispatchInput(root, win);
+                  return true;
+                }
+              }
+              root.textContent = replacement;
+              dispatchInput(root, win);
+              return true;
+            }
+
             const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
             let node = walker.nextNode();
             while (node) {
-              const index = node.nodeValue.indexOf(original);
-              if (index >= 0) {
-                const range = doc.createRange();
-                range.setStart(node, index);
-                range.setEnd(node, index + original.length);
+              const range = findNormalizedRange(node.nodeValue, originalNormalized);
+              if (range) {
+                const domRange = doc.createRange();
+                domRange.setStart(node, range.start);
+                domRange.setEnd(node, range.end);
                 root.focus();
+                if (selection) {
+                  selection.removeAllRanges();
+                  selection.addRange(domRange);
+                }
+                if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
+                  dispatchInput(root, win);
+                  return true;
+                }
+                node.nodeValue = node.nodeValue.slice(0, range.start) + replacement + node.nodeValue.slice(range.end);
+                dispatchInput(root, win);
+                return true;
+              }
+              node = walker.nextNode();
+            }
+
+            // Cross-node fallback: select by matching full editable text substring via Selection API.
+            if (selection && rootText.includes(original)) {
+              const index = rootText.indexOf(original);
+              // Best effort: select all and insert when the editable is short / mostly the selection.
+              if (rootText.length <= original.length + 40) {
+                root.focus();
+                const range = doc.createRange();
+                range.selectNodeContents(root);
                 selection.removeAllRanges();
                 selection.addRange(range);
                 if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
                   dispatchInput(root, win);
                   return true;
                 }
-                node.nodeValue = node.nodeValue.slice(0, index) + replacement + node.nodeValue.slice(index + original.length);
-                dispatchInput(root, win);
-                return true;
               }
-              node = walker.nextNode();
+              void index;
             }
 
             return false;
@@ -281,7 +875,7 @@ enum TextReplacementService {
                 if (active.tagName === "TEXTAREA" || active.tagName === "INPUT") {
                   if (replaceTextControl(active, win)) return true;
                 }
-                if (active.isContentEditable || active.classList?.contains("ql-editor")) {
+                if (active.isContentEditable || active.getAttribute?.("contenteditable") === "true" || active.classList?.contains("ql-editor")) {
                   if (replaceContentEditable(active, win)) return true;
                 }
                 if (active.tagName === "IFRAME" && active.contentWindow) {
@@ -289,7 +883,7 @@ enum TextReplacementService {
                 }
               }
 
-              const candidates = Array.from(doc.querySelectorAll("textarea,input:not([type=password]),[contenteditable=true],.ql-editor"))
+              const candidates = Array.from(doc.querySelectorAll("textarea,input:not([type=password]),[contenteditable=true],[contenteditable=''],.ql-editor,[role=textbox]"))
                 .filter((element) => !element.classList?.contains("read-mode"));
               for (const candidate of candidates) {
                 if (candidate.tagName === "TEXTAREA" || candidate.tagName === "INPUT") {
@@ -307,6 +901,94 @@ enum TextReplacementService {
           };
 
           return replaceInWindow(window) ? "OK" : "NO_MATCH";
+        })();
+        """
+    }
+
+    private static func chromeReselectJavaScript(original: String) -> String {
+        """
+        (() => {
+          const original = \(javaScriptStringLiteral(original));
+          const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+          const originalNormalized = normalize(original);
+
+          const selectInWindow = (win) => {
+            try {
+              const doc = win.document;
+              const active = doc.activeElement;
+              if (active && (active.tagName === "TEXTAREA" || active.tagName === "INPUT")) {
+                const value = active.value || "";
+                let start = value.indexOf(original);
+                let end = start >= 0 ? start + original.length : -1;
+                if (start < 0) {
+                  // normalized search
+                  const collapsed = value.replace(/\\s+/g, " ");
+                  const idx = collapsed.indexOf(originalNormalized);
+                  if (idx >= 0) {
+                    start = 0; end = value.length;
+                  }
+                }
+                if (start >= 0 && end > start) {
+                  active.focus();
+                  active.setSelectionRange(start, end);
+                  return true;
+                }
+              }
+
+              const candidates = Array.from(doc.querySelectorAll("[contenteditable=true],[contenteditable=''],.ql-editor,[role=textbox],textarea,input:not([type=password])"));
+              for (const candidate of candidates) {
+                if (candidate.tagName === "TEXTAREA" || candidate.tagName === "INPUT") {
+                  const value = candidate.value || "";
+                  const start = value.indexOf(original);
+                  if (start >= 0) {
+                    candidate.focus();
+                    candidate.setSelectionRange(start, start + original.length);
+                    return true;
+                  }
+                } else {
+                  const text = candidate.innerText || candidate.textContent || "";
+                  if (normalize(text).includes(originalNormalized)) {
+                    candidate.focus();
+                    const selection = win.getSelection();
+                    const range = doc.createRange();
+                    range.selectNodeContents(candidate);
+                    selection.removeAllRanges();
+                    selection.addRange(range);
+                    return true;
+                  }
+                }
+              }
+
+              for (let index = 0; index < win.frames.length; index += 1) {
+                if (selectInWindow(win.frames[index])) return true;
+              }
+            } catch (_) {}
+            return false;
+          };
+
+          return selectInWindow(window) ? "OK" : "NO_MATCH";
+        })();
+        """
+    }
+
+    private static func chromeContainsJavaScript(text: String) -> String {
+        """
+        (() => {
+          const needle = \(javaScriptStringLiteral(text));
+          const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
+          const needleNormalized = normalize(needle);
+          const search = (win) => {
+            try {
+              const doc = win.document;
+              const bodyText = doc.body ? (doc.body.innerText || doc.body.textContent || "") : "";
+              if (normalize(bodyText).includes(needleNormalized)) return true;
+              for (let index = 0; index < win.frames.length; index += 1) {
+                if (search(win.frames[index])) return true;
+              }
+            } catch (_) {}
+            return false;
+          };
+          return search(window) ? "YES" : "NO";
         })();
         """
     }
@@ -330,46 +1012,90 @@ enum TextReplacementService {
     }
 
     private static func activateOriginalApp(_ context: SelectionContext) {
-        if let appBundleURL = context.appBundleURL {
-            let configuration = NSWorkspace.OpenConfiguration()
-            configuration.activates = true
-            NSWorkspace.shared.openApplication(
-                at: appBundleURL,
-                configuration: configuration
-            ) { app, error in
-                if let error {
-                    logger.info("LaunchServices activation failed error=\(error.localizedDescription, privacy: .public)")
-                } else {
-                    logger.info("LaunchServices activation requested app=\(app?.localizedName ?? context.appName, privacy: .public)")
-                }
-            }
-        } else {
-            let activated = NSRunningApplication(processIdentifier: context.appProcessIdentifier)?
-                .activate(options: []) ?? false
-            logger.info("Fallback process activation result=\(activated)")
+        // Always activate by PID so we bring the existing window to front.
+        // NSWorkspace.openApplication(at:) can launch a second instance (bad for Outlook).
+        let activated = NSRunningApplication(processIdentifier: context.appProcessIdentifier)?
+            .activate(options: [.activateIgnoringOtherApps]) ?? false
+        logger.info("App activation by PID result=\(activated) app=\(context.appName, privacy: .public)")
+    }
+
+    private static func sendPasteKeystroke(to processIdentifier: pid_t? = nil) {
+        postKeyboardEvents(to: processIdentifier) {
+            let source = CGEventSource(stateID: .combinedSessionState)
+            let keyDown = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: true)
+            let keyUp = CGEvent(keyboardEventSource: source, virtualKey: CGKeyCode(kVK_ANSI_V), keyDown: false)
+            keyDown?.flags = .maskCommand
+            keyUp?.flags = .maskCommand
+            return [keyDown, keyUp]
         }
     }
 
-    private static func sendPasteKeystroke() {
-        let source = CGEventSource(stateID: .hidSystemState)
-        let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: true)
-        let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0x09, keyDown: false)
+    private static func sendUnicodeText(_ text: String, to processIdentifier: pid_t) {
+        let utf16 = Array(text.utf16)
+        guard !utf16.isEmpty else { return }
 
-        keyDown?.flags = .maskCommand
-        keyUp?.flags = .maskCommand
+        postKeyboardEvents(to: processIdentifier) {
+            let source = CGEventSource(stateID: .combinedSessionState)
+            guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: true),
+                  let keyUp = CGEvent(keyboardEventSource: source, virtualKey: 0, keyDown: false) else {
+                return []
+            }
+            utf16.withUnsafeBufferPointer { buffer in
+                guard let base = buffer.baseAddress else { return }
+                keyDown.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+                keyUp.keyboardSetUnicodeString(stringLength: buffer.count, unicodeString: base)
+            }
+            return [keyDown, keyUp]
+        }
+    }
 
-        keyDown?.post(tap: .cghidEventTap)
-        keyUp?.post(tap: .cghidEventTap)
+    private static func clickAtScreenPoint(_ point: CGPoint, processIdentifier: pid_t) {
+        postKeyboardEvents(to: processIdentifier) {
+            let source = CGEventSource(stateID: .combinedSessionState)
+            let down = CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseDown,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            )
+            let up = CGEvent(
+                mouseEventSource: source,
+                mouseType: .leftMouseUp,
+                mouseCursorPosition: point,
+                mouseButton: .left
+            )
+            return [down, up]
+        }
+    }
+
+    private static func postKeyboardEvents(
+        to processIdentifier: pid_t?,
+        makeEvents: () -> [CGEvent?]
+    ) {
+        runOnMainThread {
+            let events = makeEvents().compactMap { $0 }
+            for event in events {
+                if let processIdentifier {
+                    event.postToPid(processIdentifier)
+                } else {
+                    event.post(tap: .cghidEventTap)
+                }
+            }
+        }
     }
 
     private static func restoreFocusAndSelection(_ context: SelectionContext) {
         let appElement = AXUIElementCreateApplication(context.appProcessIdentifier)
+
+        // Focus the element first
         _ = AXUIElementSetAttributeValue(
             appElement,
             kAXFocusedUIElementAttribute as CFString,
             context.focusedElement
         )
+        _ = AXUIElementPerformAction(context.focusedElement, kAXRaiseAction as CFString)
 
+        // Re-select the original text so the paste replaces it rather than inserting
         if let range = context.selectedTextRange {
             var mutableRange = range
             if let rangeValue = AXValueCreate(.cfRange, &mutableRange) {
@@ -380,10 +1106,15 @@ enum TextReplacementService {
                 )
                 logger.info("Restore selection range result=\(rangeResult.rawValue)")
             }
+        } else {
+            // No stored range — try selecting the original text by value so paste replaces it
+            _ = AXUIElementSetAttributeValue(
+                context.focusedElement,
+                kAXSelectedTextAttribute as CFString,
+                context.text as CFTypeRef
+            )
+            logger.info("Restore selection fallback: wrote original text as selected text")
         }
-
-        let raiseResult = AXUIElementPerformAction(context.focusedElement, kAXRaiseAction as CFString)
-        logger.info("Restore focus raise result=\(raiseResult.rawValue)")
     }
 
     private static func valueReflectsReplacement(_ context: SelectionContext, replacement: String) -> Bool {
@@ -411,5 +1142,18 @@ enum TextReplacementService {
             return nil
         }
         return value
+    }
+}
+
+private extension String {
+    func appendToFile(_ path: String) throws {
+        let data = Data((self).utf8)
+        if let handle = FileHandle(forWritingAtPath: path) {
+            handle.seekToEndOfFile()
+            handle.write(data)
+            handle.closeFile()
+        } else {
+            try data.write(to: URL(fileURLWithPath: path))
+        }
     }
 }

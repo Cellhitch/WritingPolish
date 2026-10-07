@@ -11,20 +11,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     )
 
     private var statusItem: NSStatusItem?
+    private var readinessMenuItem: NSMenuItem?
     private var helperMenuItem: NSMenuItem?
     private var permissionMenuItem: NSMenuItem?
     private var inputMonitoringMenuItem: NSMenuItem?
     private var settingsWindowController: SettingsWindowController?
     private let floatingButtonController = FloatingButtonController()
     private let suggestionsPanelController = SuggestionsPanelController()
+    private let replacementQueue = DispatchQueue(
+        label: "com.hitch.WritingPolish.replacement",
+        qos: .userInitiated
+    )
     private var currentTask: Task<Void, Never>?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.servicesProvider = self
+        NSUpdateDynamicServices()
+
         setupStatusItem()
         setupSelectionHandling()
 
-        permissionController.request()
-        inputMonitoringController.request()
+        permissionController.refresh()
+        inputMonitoringController.refresh()
         selectionMonitor.start()
 
         if !settings.hasAPIKey {
@@ -51,6 +59,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let titleItem = NSMenuItem(title: "WritingPolish", action: nil, keyEquivalent: "")
         titleItem.isEnabled = false
         menu.addItem(titleItem)
+
+        let readinessItem = NSMenuItem(title: "Status: Starting...", action: nil, keyEquivalent: "")
+        readinessItem.isEnabled = false
+        readinessMenuItem = readinessItem
+        menu.addItem(readinessItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let settingsItem = NSMenuItem(
@@ -90,6 +104,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
 
+        let improveItem = NSMenuItem(
+            title: "Improve Current Selection",
+            action: #selector(improveFromMenu),
+            keyEquivalent: "i"
+        )
+        improveItem.keyEquivalentModifierMask = [.command, .shift]
+        improveItem.target = self
+        menu.addItem(improveItem)
+
+        let quickReplaceItem = NSMenuItem(
+            title: "Quick Replace (Option 2)",
+            action: #selector(quickReplaceFromMenu),
+            keyEquivalent: "r"
+        )
+        quickReplaceItem.keyEquivalentModifierMask = [.command, .shift]
+        quickReplaceItem.target = self
+        menu.addItem(quickReplaceItem)
+
+        menu.addItem(NSMenuItem.separator())
+
         let quitItem = NSMenuItem(
             title: "Quit WritingPolish",
             action: #selector(quit),
@@ -111,8 +145,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.floatingButtonController.hide()
         }
 
-        floatingButtonController.onClick = { [weak self] context in
+        floatingButtonController.onImproveClick = { [weak self] context in
             self?.improve(context)
+        }
+
+        floatingButtonController.onQuickReplaceClick = { [weak self] context in
+            self?.quickReplace(context)
         }
 
         suggestionsPanelController.onUse = { [weak self] suggestion in
@@ -123,11 +161,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(suggestion, forType: .string)
         }
+
+        suggestionsPanelController.onRetry = { [weak self] context in
+            self?.improve(context)
+        }
+
+        suggestionsPanelController.onOpenSettings = { [weak self] in
+            self?.openSettingsWindow()
+        }
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
         permissionController.refresh()
         inputMonitoringController.refresh()
+        readinessMenuItem?.title = readinessTitle()
         helperMenuItem?.state = settings.isSelectionHelperEnabled ? .on : .off
         permissionMenuItem?.state = permissionController.isTrusted ? .on : .off
         permissionMenuItem?.title = permissionController.isTrusted
@@ -144,8 +191,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         floatingButtonController.hide()
         suggestionsPanelController.showLoading(for: context)
 
-        guard settings.hasAPIKey else {
-            suggestionsPanelController.showError("Add an API key in Settings first.")
+        do {
+            try settings.validate()
+        } catch {
+            suggestionsPanelController.showError(error.localizedDescription)
             openSettingsWindow()
             return
         }
@@ -155,7 +204,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         currentTask = Task {
             do {
                 let suggestions = try await withTimeout(seconds: 35) {
-                    try await client.improve(text: context.text)
+                    try await client.improve(
+                        text: context.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
                 }
                 await MainActor.run {
                     suggestionsPanelController.showSuggestions(suggestions)
@@ -207,20 +258,327 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    private func quickReplace(_ context: SelectionContext) {
+        floatingButtonController.hide()
+
+        do {
+            try settings.validate()
+        } catch {
+            showQuickReplaceError(error.localizedDescription)
+            openSettingsWindow()
+            return
+        }
+
+        currentTask?.cancel()
+        let client = LLMClient(settings: settings)
+        currentTask = Task {
+            do {
+                let suggestions = try await withTimeout(seconds: 35) {
+                    try await client.improve(
+                        text: context.text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                }
+                guard !Task.isCancelled else {
+                    return
+                }
+
+                await MainActor.run { [weak self] in
+                    self?.performReplace(context: context, with: suggestions[1])
+                }
+            } catch {
+                if isCancellation(error) {
+                    return
+                }
+                await MainActor.run { [weak self] in
+                    self?.showQuickReplaceError(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    private func showQuickReplaceError(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "WritingPolish"
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
+    }
+
     private func replaceSelection(with suggestion: String) {
         guard let context = suggestionsPanelController.context else {
+            NSLog("WritingPolish: GUARD FAILED: context is nil")
             return
         }
 
         suggestionsPanelController.close()
-        let replaced = TextReplacementService.replaceSelection(
-            in: context,
-            with: suggestion
-        )
+        performReplace(context: context, with: suggestion)
+    }
 
-        if !replaced {
-            suggestionsPanelController.showError("Could not replace the selected text in \(context.appName).")
+    private func performReplace(context: SelectionContext, with suggestion: String) {
+        NSLog("WritingPolish: performReplace called with suggestion len %d", suggestion.count)
+
+        let appName = context.appName.lowercased()
+        let bundleIdentifier = context.appBundleURL?.deletingPathExtension().lastPathComponent.lowercased() ?? ""
+        let isOutlook = appName.contains("outlook")
+        let isChromium = appName.contains("chrome")
+            || appName.contains("chromium")
+            || appName.contains("edge")
+            || appName.contains("brave")
+            || bundleIdentifier.contains("chrome")
+            || bundleIdentifier.contains("chromium")
+            || bundleIdentifier.contains("edge")
+            || bundleIdentifier.contains("brave")
+
+        if isOutlook || isChromium {
+            NSRunningApplication(processIdentifier: context.appProcessIdentifier)?
+                .activate(options: [.activateIgnoringOtherApps, .activateAllWindows])
         }
+
+        // Suppress clipboard-based selection detection while paste is in flight
+        // so the polling Cmd+C doesn't overwrite the replacement on the clipboard.
+        selectionMonitor.isPasteInProgress = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 5.0) { [weak self] in
+            self?.selectionMonitor.isPasteInProgress = false
+        }
+
+        // Services / quick-replace often lose the live selection during the LLM wait.
+        // Give Chrome a bit longer to become frontmost before JS replace.
+        let hasRange = (context.selectedTextRange?.length ?? 0) > 0
+        let replaceDelay: TimeInterval
+        if isOutlook {
+            replaceDelay = 0.40
+        } else if isChromium {
+            replaceDelay = hasRange ? 0.25 : 0.55
+        } else {
+            replaceDelay = 0
+        }
+        replacementQueue.asyncAfter(deadline: .now() + replaceDelay) { [weak self] in
+            let replaced = TextReplacementService.replaceSelection(
+                in: context,
+                with: suggestion
+            )
+
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if !replaced {
+                    self.selectionMonitor.isPasteInProgress = false
+                    self.showQuickReplaceError(
+                        "Could not replace the selected text in \(context.appName). Try Improve Selection and tap Replace, or keep the text selected."
+                    )
+                }
+            }
+        }
+    }
+
+    private func readinessTitle() -> String {
+        if !permissionController.isTrusted {
+            return "Status: Needs Accessibility Permission"
+        }
+
+        if !inputMonitoringController.isTrusted {
+            return "Status: Needs Input Monitoring"
+        }
+
+        if !settings.isSelectionHelperEnabled {
+            return "Status: Selection Helper Paused"
+        }
+
+        do {
+            try settings.validate()
+        } catch SettingsValidationError.missingAPIKey {
+            return "Status: Add API Key"
+        } catch SettingsValidationError.missingEndpoint {
+            return "Status: Add API Endpoint"
+        } catch SettingsValidationError.invalidEndpoint {
+            return "Status: Fix API Endpoint"
+        } catch SettingsValidationError.missingModel {
+            return "Status: Add Model"
+        } catch {
+            return "Status: Check Settings"
+        }
+
+        return "Status: Ready"
+    }
+
+    @objc private func improveFromMenu() {
+        triggerFromManualEntry(mode: .improve)
+    }
+
+    @objc private func quickReplaceFromMenu() {
+        triggerFromManualEntry(mode: .quickReplace)
+    }
+
+    /// Right-click Services: Improve Selection
+    @objc func improveSelectionService(
+        _ pboard: NSPasteboard,
+        userData: String,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        handleService(pboard: pboard, mode: .improve, error: error)
+    }
+
+    /// Right-click Services: Quick Replace (Option 2)
+    @objc func quickReplaceSelectionService(
+        _ pboard: NSPasteboard,
+        userData: String,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        handleService(pboard: pboard, mode: .quickReplace, error: error)
+    }
+
+    private enum ManualEntryMode {
+        case improve
+        case quickReplace
+    }
+
+    private func handleService(
+        pboard: NSPasteboard,
+        mode: ManualEntryMode,
+        error: AutoreleasingUnsafeMutablePointer<NSString?>
+    ) {
+        let serviceText = Self.readServiceText(from: pboard)
+        // Remember the app that owned the selection before Services activated us.
+        let sourceApp = selectionMonitor.lastKnownFrontApp
+            ?? NSWorkspace.shared.frontmostApplication.flatMap { app in
+                app.processIdentifier == ProcessInfo.processInfo.processIdentifier ? nil : app
+            }
+
+        // Prefer the text macOS already put on the Services pasteboard.
+        // AX capture often fails here because WritingPolish becomes frontmost.
+        if let serviceText,
+           serviceText.count >= 2,
+           serviceText.count <= 4_000,
+           let context = makeFallbackContext(text: serviceText, preferredApp: sourceApp) {
+            switch mode {
+            case .improve:
+                improve(context)
+            case .quickReplace:
+                quickReplace(context)
+            }
+            return
+        }
+
+        triggerFromManualEntry(mode: mode, preferredText: serviceText, preferredApp: sourceApp) { message in
+            error.pointee = message as NSString
+        }
+    }
+
+    private static func readServiceText(from pboard: NSPasteboard) -> String? {
+        let types: [NSPasteboard.PasteboardType] = [
+            .string,
+            NSPasteboard.PasteboardType("public.utf8-plain-text"),
+            NSPasteboard.PasteboardType("public.plain-text"),
+            .rtf
+        ]
+
+        for type in types {
+            if type == .rtf,
+               let data = pboard.data(forType: .rtf),
+               let attributed = NSAttributedString(rtf: data, documentAttributes: nil) {
+                let text = attributed.string.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty {
+                    return text
+                }
+                continue
+            }
+
+            if let text = pboard.string(forType: type)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty {
+                return text
+            }
+        }
+
+        if let objects = pboard.readObjects(forClasses: [NSString.self], options: nil) as? [String],
+           let text = objects.first?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !text.isEmpty {
+            return text
+        }
+
+        return nil
+    }
+
+    private func triggerFromManualEntry(
+        mode: ManualEntryMode,
+        preferredText: String? = nil,
+        preferredApp: NSRunningApplication? = nil,
+        onError: ((String) -> Void)? = nil
+    ) {
+        floatingButtonController.hide()
+
+        selectionMonitor.captureCurrentSelection { [weak self] context in
+            guard let self else { return }
+
+            if let context {
+                switch mode {
+                case .improve:
+                    self.improve(context)
+                case .quickReplace:
+                    self.quickReplace(context)
+                }
+                return
+            }
+
+            if let preferredText,
+               preferredText.count >= 2,
+               preferredText.count <= 4_000,
+               let fallback = self.makeFallbackContext(text: preferredText, preferredApp: preferredApp) {
+                switch mode {
+                case .improve:
+                    self.improve(fallback)
+                case .quickReplace:
+                    self.quickReplace(fallback)
+                }
+                return
+            }
+
+            let message = "No selected text found. Select text first, then try again."
+            onError?(message)
+            self.showQuickReplaceError(message)
+        }
+    }
+
+    private func makeFallbackContext(
+        text: String,
+        preferredApp: NSRunningApplication? = nil
+    ) -> SelectionContext? {
+        let selfPID = ProcessInfo.processInfo.processIdentifier
+        let app = preferredApp
+            ?? selectionMonitor.lastKnownFrontApp
+            ?? NSWorkspace.shared.runningApplications.first(where: {
+                $0.isActive && $0.processIdentifier != selfPID
+            })
+            ?? NSWorkspace.shared.frontmostApplication.flatMap {
+                $0.processIdentifier == selfPID ? nil : $0
+            }
+
+        guard let app, app.processIdentifier != selfPID else {
+            // Still allow Improve/Copy with suggestions even if we lost the source app.
+            // Replace may fail later, but at least the service won't show a false "no text" error.
+            let dummy = AXUIElementCreateApplication(selfPID)
+            return SelectionContext(
+                text: text,
+                focusedElement: dummy,
+                selectedTextRange: nil,
+                selectedTextBounds: nil,
+                appProcessIdentifier: selfPID,
+                appBundleURL: nil,
+                appName: "the current app",
+                mouseLocation: NSEvent.mouseLocation
+            )
+        }
+
+        let appElement = AXUIElementCreateApplication(app.processIdentifier)
+        return SelectionContext(
+            text: text,
+            focusedElement: appElement,
+            selectedTextRange: nil,
+            selectedTextBounds: nil,
+            appProcessIdentifier: app.processIdentifier,
+            appBundleURL: app.bundleURL,
+            appName: app.localizedName ?? "the current app",
+            mouseLocation: NSEvent.mouseLocation
+        )
     }
 
     @objc private func openSettings() {

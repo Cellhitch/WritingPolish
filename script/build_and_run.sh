@@ -6,6 +6,46 @@ APP_NAME="WritingPolish"
 BUNDLE_ID="com.hitch.WritingPolish"
 MIN_SYSTEM_VERSION="13.0"
 
+INSTALL_APP="/Applications/$APP_NAME.app"
+
+resolve_sign_identity() {
+  if [[ -n "${CODESIGN_IDENTITY:-}" ]]; then
+    echo "$CODESIGN_IDENTITY"
+    return
+  fi
+
+  local identity
+  while IFS= read -r identity; do
+    case "$identity" in
+      "WritingPolish Dev"|"Developer ID Application:"*|"Apple Development:"*)
+        echo "$identity"
+        return
+        ;;
+    esac
+  done < <(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*[0-9A-F]*[[:space:]]*"\(.*\)"/\1/p')
+
+  local first_identity
+  first_identity="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/^[[:space:]]*[0-9]*)[[:space:]]*[0-9A-F]*[[:space:]]*"\(.*\)"/\1/p' | head -n 1 || true)"
+  if [[ -n "$first_identity" ]]; then
+    echo "$first_identity"
+    return
+  fi
+
+  echo "-"
+}
+
+install_app_bundle() {
+  mkdir -p "$(dirname "$INSTALL_APP")"
+  rm -rf "$INSTALL_APP"
+  /usr/bin/ditto "$APP_BUNDLE" "$INSTALL_APP"
+  codesign --force --deep --sign "$SIGN_IDENTITY" "$INSTALL_APP" >/dev/null
+  /usr/bin/touch "$INSTALL_APP"
+}
+
+describe_signature() {
+  codesign -dv --verbose=2 "$1" 2>&1 | awk -F= '/^Identifier=|^Signature=|^TeamIdentifier=|^Authority=/ {print}'
+}
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DIST_DIR="$ROOT_DIR/dist"
 APP_BUNDLE="$DIST_DIR/$APP_NAME.app"
@@ -67,34 +107,95 @@ cat >"$INFO_PLIST" <<PLIST
   <string>WritingPolish needs permission to read and replace selected text in Chrome web editors.</string>
   <key>NSPrincipalClass</key>
   <string>NSApplication</string>
+  <key>NSServices</key>
+  <array>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key>
+        <string>WritingPolish Improve</string>
+      </dict>
+      <key>NSMessage</key>
+      <string>improveSelectionService</string>
+      <key>NSPortName</key>
+      <string>WritingPolish</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>NSStringPboardType</string>
+        <string>public.utf8-plain-text</string>
+        <string>public.plain-text</string>
+      </array>
+    </dict>
+    <dict>
+      <key>NSMenuItem</key>
+      <dict>
+        <key>default</key>
+        <string>WritingPolish Quick Replace</string>
+      </dict>
+      <key>NSMessage</key>
+      <string>quickReplaceSelectionService</string>
+      <key>NSPortName</key>
+      <string>WritingPolish</string>
+      <key>NSSendTypes</key>
+      <array>
+        <string>NSStringPboardType</string>
+        <string>public.utf8-plain-text</string>
+        <string>public.plain-text</string>
+      </array>
+    </dict>
+  </array>
 </dict>
 </plist>
 PLIST
 
-# Privacy permissions like Input Monitoring are tied to the app's code signature
-# requirement. Ad-hoc signing changes on every rebuild, which can reset grants.
-# If you have a stable signing identity, use it to keep permissions persistent.
-SIGN_IDENTITY="${CODESIGN_IDENTITY:-}"
-if [[ -z "$SIGN_IDENTITY" ]]; then
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*\"\\(Developer ID Application:.*\\)\".*/\\1/p' | head -n 1 || true)"
-fi
-if [[ -z "$SIGN_IDENTITY" ]]; then
-  SIGN_IDENTITY="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*\"\\(Apple Development:.*\\)\".*/\\1/p' | head -n 1 || true)"
-fi
-if [[ -z "$SIGN_IDENTITY" ]]; then
-  SIGN_IDENTITY="-"
-  echo "warning: using ad-hoc signing; macOS privacy permissions may reset after rebuilds. Set CODESIGN_IDENTITY to a stable identity to avoid this." >&2
+# Privacy permissions are tied to the app's code signature. Ad-hoc signing resets grants
+# after every rebuild. Prefer any stable codesigning identity on this Mac.
+SIGN_IDENTITY="$(resolve_sign_identity)"
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "warning: using ad-hoc signing; macOS privacy permissions may reset after rebuilds." >&2
+  echo "warning: create a Keychain 'Code Signing' certificate named 'WritingPolish Dev', or set CODESIGN_IDENTITY." >&2
+else
+  echo "signing with: $SIGN_IDENTITY"
 fi
 
 codesign --force --deep --sign "$SIGN_IDENTITY" "$APP_BUNDLE" >/dev/null
 /usr/bin/touch "$APP_BUNDLE"
+install_app_bundle
 sleep 0.2
 
+# Refresh Launch Services so right-click Services appear after install.
+/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$INSTALL_APP" >/dev/null 2>&1 || true
+
+# Force-enable WritingPolish items in the Services / context menu.
+enable_service_menu_item() {
+  local title="$1"
+  local message="$2"
+  local key="/Applications/WritingPolish.app - ${title} - ${message}"
+  /usr/bin/defaults write pbs NSServicesStatus -dict-add "$key" '{ enabled_context_menu = 1; enabled_services_menu = 1; }' 2>/dev/null || true
+}
+enable_service_menu_item "WritingPolish Improve" "improveSelectionService"
+enable_service_menu_item "WritingPolish Quick Replace" "quickReplaceSelectionService"
+/System/Library/CoreServices/pbs -flush >/dev/null 2>&1 || true
+
+echo "installed: $INSTALL_APP"
+describe_signature "$INSTALL_APP" || true
+if [[ "$SIGN_IDENTITY" == "-" ]]; then
+  echo "tip: remove duplicate WritingPolish entries in System Settings > Privacy, then grant once for $INSTALL_APP only."
+fi
+
+INSTALL_BINARY="$INSTALL_APP/Contents/MacOS/$APP_NAME"
+
 open_app() {
-  /usr/bin/open -n "$APP_BUNDLE" || {
-    sleep 1
-    /usr/bin/open -n "$APP_BUNDLE"
-  }
+  # If a dev API key is set, launch the installed binary directly so the env var is inherited.
+  if [[ -n "${WRITING_POLISH_API_KEY:-}" ]]; then
+    echo "dev: launching with WRITING_POLISH_API_KEY from environment"
+    "$INSTALL_BINARY" &
+  else
+    /usr/bin/open -n "$INSTALL_APP" || {
+      sleep 1
+      /usr/bin/open -n "$INSTALL_APP"
+    }
+  fi
 }
 
 case "$MODE" in
@@ -102,7 +203,7 @@ case "$MODE" in
     open_app
     ;;
   --debug|debug)
-    lldb -- "$APP_BINARY"
+    lldb -- "$INSTALL_BINARY"
     ;;
   --logs|logs)
     open_app

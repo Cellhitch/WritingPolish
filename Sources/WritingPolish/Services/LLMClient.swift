@@ -92,6 +92,10 @@ struct LLMClient {
         return Array(suggestions.prefix(2))
     }
 
+    func testConnection() async throws {
+        _ = try await improve(text: "Please improve this short connection test sentence.")
+    }
+
     private var systemPrompt: String {
         """
         You create exactly two improved English suggestions for selected text.

@@ -2,36 +2,45 @@ import AppKit
 import SwiftUI
 
 final class FloatingButtonController {
-    var onClick: ((SelectionContext) -> Void)?
+    var onImproveClick: ((SelectionContext) -> Void)?
+    var onQuickReplaceClick: ((SelectionContext) -> Void)?
 
     private let panel: NSPanel
     private var context: SelectionContext?
 
     init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 40, height: 40),
+            contentRect: NSRect(x: 0, y: 0, width: 96, height: 48),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         panel.isOpaque = false
         panel.backgroundColor = .clear
-        panel.hasShadow = true
+        panel.hasShadow = false
         panel.level = .floating
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
         panel.hidesOnDeactivate = false
 
-        panel.contentView = NSHostingView(
-            rootView: FloatingButtonView { [weak self] in
-                self?.trigger()
-            }
+        let hostingView = NSHostingView(
+            rootView: FloatingButtonView(
+                onImprove: { [weak self] in
+                    self?.triggerImprove()
+                },
+                onQuickReplace: { [weak self] in
+                    self?.triggerQuickReplace()
+                }
+            )
         )
+        hostingView.wantsLayer = true
+        hostingView.layer?.backgroundColor = NSColor.clear.cgColor
+        panel.contentView = hostingView
     }
 
     func show(for context: SelectionContext) {
         self.context = context
 
-        let size = NSSize(width: 40, height: 40)
+        let size = NSSize(width: 96, height: 48)
         let mouse = context.mouseLocation
         panel.setFrame(
             NSRect(
@@ -50,11 +59,19 @@ final class FloatingButtonController {
         context = nil
     }
 
-    private func trigger() {
+    private func triggerImprove() {
         guard let context else {
             return
         }
 
-        onClick?(context)
+        onImproveClick?(context)
+    }
+
+    private func triggerQuickReplace() {
+        guard let context else {
+            return
+        }
+
+        onQuickReplaceClick?(context)
     }
 }

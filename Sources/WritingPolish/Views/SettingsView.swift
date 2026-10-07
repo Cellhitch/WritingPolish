@@ -9,6 +9,7 @@ struct SettingsView: View {
 
     @State private var statusMessage: String?
     @State private var statusIsError = false
+    @State private var isTestingConnection = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -104,6 +105,18 @@ struct SettingsView: View {
                 Spacer()
 
                 Button {
+                    testConnection()
+                } label: {
+                    if isTestingConnection {
+                        ProgressView()
+                            .controlSize(.small)
+                    } else {
+                        Label("Test Connection", systemImage: "network")
+                    }
+                }
+                .disabled(isTestingConnection)
+
+                Button {
                     save()
                 } label: {
                     Label("Save", systemImage: "checkmark")
@@ -113,7 +126,7 @@ struct SettingsView: View {
             }
         }
         .padding(22)
-        .frame(width: 560, height: 520)
+        .frame(width: 560, height: 580)
         .onAppear {
             permissionController.refresh()
             inputMonitoringController.refresh()
@@ -169,6 +182,30 @@ struct SettingsView: View {
         } catch {
             statusIsError = true
             statusMessage = error.localizedDescription
+        }
+    }
+
+    private func testConnection() {
+        isTestingConnection = true
+        statusIsError = false
+        statusMessage = "Testing connection..."
+
+        Task {
+            do {
+                try settings.validate()
+                try await LLMClient(settings: settings).testConnection()
+                await MainActor.run {
+                    statusIsError = false
+                    statusMessage = "Connected."
+                    isTestingConnection = false
+                }
+            } catch {
+                await MainActor.run {
+                    statusIsError = true
+                    statusMessage = error.localizedDescription
+                    isTestingConnection = false
+                }
+            }
         }
     }
 }
