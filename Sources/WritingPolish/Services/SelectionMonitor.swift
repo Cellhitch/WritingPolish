@@ -26,6 +26,8 @@ final class SelectionMonitor {
     private var chromeSelectionProbeAllowed = false
     private var lastChromeJavaScriptProbeAt: Date?
     private var lastCopyKeystrokeAt: Date?
+    private var accessibilityEnabledChromiumPIDs: Set<pid_t> = []
+    private var hasShownChromeJavaScriptDisabledAlert = false
     private let chromeJavaScriptProbeInterval: TimeInterval = 0.9
     private let copyKeystrokeMinimumInterval: TimeInterval = 1.5
     private let selectionDragThreshold: CGFloat = 4
@@ -314,6 +316,7 @@ final class SelectionMonitor {
         lastKnownFrontApp = frontmostApp
 
         let appElement = AXUIElementCreateApplication(frontmostApp.processIdentifier)
+        enableChromiumAccessibilityIfNeeded(for: frontmostApp, appElement: appElement)
         let focusedElement = copyFocusedElement(from: appElement)
         let isOutlook = isOutlookApp(frontmostApp)
         let skipDeepSearch = skipDeepSearchUnlessOutlook && !isOutlook
@@ -360,7 +363,7 @@ final class SelectionMonitor {
             selectedBounds = copySelectedBounds(from: realElement, range: selectedRange)
         } else if isChromiumApp(frontmostApp),
                   allowChromeJavaScriptProbe,
-                  (requireSelectionHelper ? shouldRunChromeJavaScriptProbe() : true),
+                  (isPeriodicPoll ? shouldRunChromeJavaScriptProbe() : true),
                   !isPasteInProgress,
                   let chromeSelection = copySelectedTextViaChromeJavaScript(for: frontmostApp) {
             let realElement = findSettableTextElement(appElement: appElement) ?? focusedElement ?? appElement
@@ -463,6 +466,35 @@ final class SelectionMonitor {
         return true
     }
 
+    /// Chromium only builds its web-content accessibility tree when it believes an assistive
+    /// technology is attached. Without this, AXSelectedText is empty for page content and the
+    /// sparkle never appears.
+    private func enableChromiumAccessibilityIfNeeded(for app: NSRunningApplication, appElement: AXUIElement) {
+        guard isChromiumApp(app),
+              !accessibilityEnabledChromiumPIDs.contains(app.processIdentifier) else {
+            return
+        }
+        accessibilityEnabledChromiumPIDs.insert(app.processIdentifier)
+        let manual = AXUIElementSetAttributeValue(appElement, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+        let enhanced = AXUIElementSetAttributeValue(appElement, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
+        Self.logger.info("Enabled Chromium accessibility app=\(app.localizedName ?? "unknown", privacy: .public) manual=\(manual.rawValue) enhanced=\(enhanced.rawValue)")
+    }
+
+    private func notifyChromeJavaScriptDisabledIfNeeded(appName: String, errorNumber: Int?) {
+        // Error 12 means "Allow JavaScript from Apple Events" is off in Chrome.
+        guard errorNumber == 12, !hasShownChromeJavaScriptDisabledAlert else {
+            return
+        }
+        hasShownChromeJavaScriptDisabledAlert = true
+        DispatchQueue.main.async {
+            let alert = NSAlert()
+            alert.messageText = "WritingPolish needs one Chrome setting"
+            alert.informativeText = "In \(appName), choose View > Developer > Allow JavaScript from Apple Events, then select text again. This lets WritingPolish read and replace text in web editors."
+            alert.alertStyle = .informational
+            alert.runModal()
+        }
+    }
+
     private func shouldRunChromeJavaScriptProbe() -> Bool {
         guard let lastChromeJavaScriptProbeAt else {
             return true
@@ -507,6 +539,10 @@ final class SelectionMonitor {
         guard let result = NSAppleScript(source: scriptSource)?.executeAndReturnError(&errorInfo) else {
             let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "unknown"
             Self.logger.info("Chrome JavaScript selection fallback failed app=\(app.localizedName ?? "unknown", privacy: .public) error=\(message, privacy: .public)")
+            notifyChromeJavaScriptDisabledIfNeeded(
+                appName: app.localizedName ?? "Chrome",
+                errorNumber: errorInfo?[NSAppleScript.errorNumber] as? Int
+            )
             return nil
         }
 
