@@ -7,12 +7,16 @@ enum TextReplacementService {
     private static let logger = Logger(subsystem: "com.hitch.WritingPolish", category: "replacement")
     private static var automationPermissionRetryAfterByBundleIdentifier: [String: Date] = [:]
 
+    /// Human-readable reason for the most recent failed replacement, for the caller to show.
+    private(set) static var lastFailureHint: String?
+
     private static func replacementPause(_ interval: TimeInterval) {
         guard interval > 0 else { return }
         usleep(useconds_t(interval * 1_000_000))
     }
 
     static func replaceSelection(in context: SelectionContext, with replacement: String) -> Bool {
+        lastFailureHint = nil
         if context.appName.lowercased().contains("outlook") {
             return replaceOutlookComposeText(in: context, with: replacement)
         }
@@ -54,9 +58,32 @@ enum TextReplacementService {
             return true
         }
 
+        // JavaScript from Apple Events may be disabled or Automation denied. Chrome keeps its
+        // live selection while inactive, so fall back to Accessibility, then a single paste.
+        if setSelectedTextDirectly(in: context, replacement: replacement) {
+            NSLog("WritingPolish: Chrome replace succeeded via Accessibility")
+            return true
+        }
+
+        if lastChromeJavaScriptFailedForPermission {
+            activateOriginalApp(context)
+            _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
+            replacementPause(0.25)
+            if pasteReplacement(into: context, replacement: replacement) {
+                NSLog("WritingPolish: Chrome replace attempted via plain paste (JavaScript unavailable)")
+                lastFailureHint = chromeSetupHint
+                return true
+            }
+        }
+
+        lastFailureHint = chromeSetupHint
         NSLog("WritingPolish: Chrome replace failed")
         return false
     }
+
+    private static let chromeSetupHint = "If this keeps failing in Chrome, open View > Developer > Allow JavaScript from Apple Events and allow WritingPolish under System Settings > Privacy & Security > Automation."
+
+    private static var lastChromeJavaScriptFailedForPermission = false
 
     private static func replaceChromiumViaPaste(in context: SelectionContext, replacement: String) -> Bool {
         // AX ranges for web content are unreliable, so always let the page re-select the text.
@@ -650,9 +677,11 @@ enum TextReplacementService {
             for: bundleIdentifier,
             appName: context.appName
         ) else {
+            lastChromeJavaScriptFailedForPermission = true
             return nil
         }
 
+        lastChromeJavaScriptFailedForPermission = false
         let scriptSource = """
         tell application id "\(appleScriptEscaped(bundleIdentifier))"
             if not (exists window 1) then return "NO_WINDOW"
@@ -668,6 +697,8 @@ enum TextReplacementService {
 
         guard let result = scriptResult else {
             let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "unknown"
+            let errorNumber = errorInfo?[NSAppleScript.errorNumber] as? Int
+            lastChromeJavaScriptFailedForPermission = errorNumber == 12 || errorNumber == -1743 || errorNumber == -1744
             logger.info("Chrome JavaScript failed app=\(context.appName, privacy: .public) error=\(message, privacy: .public)")
             return nil
         }

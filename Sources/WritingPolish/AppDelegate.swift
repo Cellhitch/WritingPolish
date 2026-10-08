@@ -362,9 +362,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 if !replaced {
                     self.selectionMonitor.isPasteInProgress = false
-                    self.showQuickReplaceError(
-                        "Could not replace the selected text in \(context.appName). Try Improve Selection and tap Replace, or keep the text selected."
-                    )
+                    var message = "Could not replace the selected text in \(context.appName). Try Improve Selection and tap Replace, or keep the text selected."
+                    if let hint = TextReplacementService.lastFailureHint {
+                        message += "\n\n" + hint
+                    }
+                    self.showQuickReplaceError(message)
                 }
             }
         }
