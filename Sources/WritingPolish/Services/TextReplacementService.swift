@@ -643,7 +643,16 @@ enum TextReplacementService {
             )
         )
         logger.info("Chrome JavaScript replace status=\(status ?? "nil", privacy: .public)")
-        return status == "OK"
+        guard status?.hasPrefix("OK") == true else {
+            return false
+        }
+
+        replacementPause(0.2)
+        let present = chromePageContainsText(in: context, text: replacement)
+        let originalGone = !chromePageContainsText(in: context, text: context.text)
+        let replacementContainsOriginal = SelectionTextMatching.valueContainsReplacement(replacement, replacement: context.text)
+        logger.info("Chrome JavaScript replace verify present=\(present) original_gone=\(originalGone)")
+        return present && (originalGone || replacementContainsOriginal)
     }
 
     private static func reselectChromeTextViaJavaScript(in context: SelectionContext) -> Bool {
@@ -784,6 +793,14 @@ enum TextReplacementService {
             return null;
           };
 
+          let target = "";
+          const describe = (element) => {
+            const id = element.id ? "#" + element.id : "";
+            const cls = typeof element.className === "string" && element.className
+              ? "." + element.className.trim().split(/\\s+/).slice(0, 2).join(".") : "";
+            return element.tagName.toLowerCase() + id + cls;
+          };
+
           const dispatchInput = (element, win) => {
             try {
               element.dispatchEvent(new win.InputEvent("input", {
@@ -869,7 +886,9 @@ enum TextReplacementService {
             if (!root) return false;
             const doc = win.document;
             const selection = win.getSelection ? win.getSelection() : null;
-            if (selection && selection.rangeCount > 0 && normalize(selection.toString()) === originalNormalized) {
+            const selectionInsideRoot = !!(selection && selection.rangeCount > 0
+              && root.contains(selection.getRangeAt(0).commonAncestorContainer));
+            if (selectionInsideRoot && normalize(selection.toString()) === originalNormalized) {
               root.focus();
               if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
                 return true;
@@ -927,10 +946,10 @@ enum TextReplacementService {
               const active = doc.activeElement;
               if (active) {
                 if (active.tagName === "TEXTAREA" || active.tagName === "INPUT") {
-                  if (replaceTextControl(active, win)) return true;
+                  if (replaceTextControl(active, win)) { target = describe(active); return true; }
                 }
                 if (active.isContentEditable || active.getAttribute?.("contenteditable") === "true" || active.classList?.contains("ql-editor")) {
-                  if (replaceContentEditable(active, win)) return true;
+                  if (replaceContentEditable(active, win)) { target = describe(active); return true; }
                 }
                 if (active.tagName === "IFRAME" && active.contentWindow) {
                   if (replaceInWindow(active.contentWindow)) return true;
@@ -941,8 +960,9 @@ enum TextReplacementService {
                 .filter((element) => !element.classList?.contains("read-mode"));
               for (const candidate of candidates) {
                 if (candidate.tagName === "TEXTAREA" || candidate.tagName === "INPUT") {
-                  if (replaceTextControl(candidate, win)) return true;
+                  if (replaceTextControl(candidate, win)) { target = describe(candidate); return true; }
                 } else if (replaceContentEditable(candidate, win)) {
+                  target = describe(candidate);
                   return true;
                 }
               }
@@ -954,7 +974,7 @@ enum TextReplacementService {
             return false;
           };
 
-          return replaceInWindow(window) ? "OK" : "NO_MATCH";
+          return replaceInWindow(window) ? "OK " + target : "NO_MATCH";
         })();
         """
     }
@@ -1076,6 +1096,10 @@ enum TextReplacementService {
               const doc = win.document;
               const bodyText = doc.body ? (doc.body.innerText || doc.body.textContent || "") : "";
               if (normalize(bodyText).includes(needleNormalized)) return true;
+              const controls = doc.querySelectorAll("textarea,input:not([type=password])");
+              for (const control of controls) {
+                if (normalize(control.value).includes(needleNormalized)) return true;
+              }
               for (let index = 0; index < win.frames.length; index += 1) {
                 if (search(win.frames[index])) return true;
               }
