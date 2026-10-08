@@ -363,7 +363,7 @@ final class SelectionMonitor {
             selectedBounds = copySelectedBounds(from: realElement, range: selectedRange)
         } else if isChromiumApp(frontmostApp),
                   allowChromeJavaScriptProbe,
-                  (isPeriodicPoll ? shouldRunChromeJavaScriptProbe() : true),
+                  (skipDeepSearchUnlessOutlook ? shouldRunChromeJavaScriptProbe() : true),
                   !isPasteInProgress,
                   let chromeSelection = copySelectedTextViaChromeJavaScript(for: frontmostApp) {
             let realElement = findSettableTextElement(appElement: appElement) ?? focusedElement ?? appElement
