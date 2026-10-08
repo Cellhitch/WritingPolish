@@ -59,15 +59,10 @@ enum TextReplacementService {
     }
 
     private static func replaceChromiumViaPaste(in context: SelectionContext, replacement: String) -> Bool {
-        // Without a live selection range, Cmd+V usually pastes at the caret (or nowhere).
-        // Only use paste when we still have a selection range from AX, or after JS re-select.
-        let hasStoredRange = (context.selectedTextRange?.length ?? 0) > 0
-        if !hasStoredRange {
-            // Ask Chrome to re-select the original text, then paste.
-            if !reselectChromeTextViaJavaScript(in: context) {
-                logger.info("Chrome paste skipped — no selection range and JS reselect failed")
-                return false
-            }
+        // AX ranges for web content are unreliable, so always let the page re-select the text.
+        guard reselectChromeTextViaJavaScript(in: context) else {
+            logger.info("Chrome paste skipped — JS reselect failed")
+            return false
         }
 
         let pasteboard = NSPasteboard.general
@@ -77,11 +72,6 @@ enum TextReplacementService {
         activateOriginalApp(context)
         _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
         replacementPause(0.35)
-        if hasStoredRange {
-            restoreFocusAndSelection(context)
-            replacementPause(0.06)
-        }
-
         sendPasteKeystroke(to: context.appProcessIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
@@ -801,6 +791,49 @@ enum TextReplacementService {
             return false;
           };
 
+
+          const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+
+          // Locates the original text across element boundaries (bold/links/paragraph breaks)
+          // and returns a DOM Range covering exactly that text.
+          const buildRangeIn = (doc, root) => {
+            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const segments = [];
+            let full = "";
+            let textNode = walker.nextNode();
+            while (textNode) {
+              segments.push({ node: textNode, start: full.length, length: textNode.nodeValue.length });
+              full += textNode.nodeValue;
+              textNode = walker.nextNode();
+            }
+            if (!segments.length) return null;
+
+            let start = full.indexOf(original);
+            let end = start >= 0 ? start + original.length : -1;
+            if (start < 0) {
+              const tokens = original.trim().split(/\\s+/).filter(Boolean).map(escapeRegExp);
+              if (!tokens.length) return null;
+              const match = new RegExp(tokens.join("\\s*")).exec(full);
+              if (!match) return null;
+              start = match.index;
+              end = start + match[0].length;
+            }
+
+            const locate = (offset, isEnd) => segments.find((segment) =>
+              isEnd
+                ? offset > segment.start && offset <= segment.start + segment.length
+                : offset >= segment.start && offset < segment.start + segment.length
+            );
+            const first = locate(start, false);
+            const last = locate(end, true);
+            if (!first || !last) return null;
+
+            const range = doc.createRange();
+            range.setStart(first.node, start - first.start);
+            range.setEnd(last.node, end - last.start);
+            return range;
+          };
+
           const replaceContentEditable = (root, win) => {
             if (!root) return false;
             const doc = win.document;
@@ -840,44 +873,18 @@ enum TextReplacementService {
               return true;
             }
 
-            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            let node = walker.nextNode();
-            while (node) {
-              const range = findNormalizedRange(node.nodeValue, originalNormalized);
-              if (range) {
-                const domRange = doc.createRange();
-                domRange.setStart(node, range.start);
-                domRange.setEnd(node, range.end);
-                root.focus();
-                if (selection) {
-                  selection.removeAllRanges();
-                  selection.addRange(domRange);
-                }
-                if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  return true;
-                }
-                node.nodeValue = node.nodeValue.slice(0, range.start) + replacement + node.nodeValue.slice(range.end);
-                dispatchInput(root, win);
+            const matchedRange = buildRangeIn(doc, root);
+            if (matchedRange && selection) {
+              root.focus();
+              selection.removeAllRanges();
+              selection.addRange(matchedRange);
+              if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
                 return true;
               }
-              node = walker.nextNode();
-            }
-
-            // Cross-node fallback: select by matching full editable text substring via Selection API.
-            if (selection && rootText.includes(original)) {
-              const index = rootText.indexOf(original);
-              // Best effort: select all and insert when the editable is short / mostly the selection.
-              if (rootText.length <= original.length + 40) {
-                root.focus();
-                const range = doc.createRange();
-                range.selectNodeContents(root);
-                selection.removeAllRanges();
-                selection.addRange(range);
-                if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  return true;
-                }
-              }
-              void index;
+              matchedRange.deleteContents();
+              matchedRange.insertNode(doc.createTextNode(replacement));
+              dispatchInput(root, win);
+              return true;
             }
 
             return false;
@@ -928,6 +935,48 @@ enum TextReplacementService {
           const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
           const originalNormalized = normalize(original);
 
+          const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+
+          // Locates the original text across element boundaries (bold/links/paragraph breaks)
+          // and returns a DOM Range covering exactly that text.
+          const buildRangeIn = (doc, root) => {
+            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const segments = [];
+            let full = "";
+            let textNode = walker.nextNode();
+            while (textNode) {
+              segments.push({ node: textNode, start: full.length, length: textNode.nodeValue.length });
+              full += textNode.nodeValue;
+              textNode = walker.nextNode();
+            }
+            if (!segments.length) return null;
+
+            let start = full.indexOf(original);
+            let end = start >= 0 ? start + original.length : -1;
+            if (start < 0) {
+              const tokens = original.trim().split(/\\s+/).filter(Boolean).map(escapeRegExp);
+              if (!tokens.length) return null;
+              const match = new RegExp(tokens.join("\\s*")).exec(full);
+              if (!match) return null;
+              start = match.index;
+              end = start + match[0].length;
+            }
+
+            const locate = (offset, isEnd) => segments.find((segment) =>
+              isEnd
+                ? offset > segment.start && offset <= segment.start + segment.length
+                : offset >= segment.start && offset < segment.start + segment.length
+            );
+            const first = locate(start, false);
+            const last = locate(end, true);
+            if (!first || !last) return null;
+
+            const range = doc.createRange();
+            range.setStart(first.node, start - first.start);
+            range.setEnd(last.node, end - last.start);
+            return range;
+          };
+
           const selectInWindow = (win) => {
             try {
               const doc = win.document;
@@ -962,12 +1011,10 @@ enum TextReplacementService {
                     return true;
                   }
                 } else {
-                  const text = candidate.innerText || candidate.textContent || "";
-                  if (normalize(text).includes(originalNormalized)) {
+                  const range = buildRangeIn(doc, candidate);
+                  if (range) {
                     candidate.focus();
                     const selection = win.getSelection();
-                    const range = doc.createRange();
-                    range.selectNodeContents(candidate);
                     selection.removeAllRanges();
                     selection.addRange(range);
                     return true;
