@@ -7,12 +7,16 @@ enum TextReplacementService {
     private static let logger = Logger(subsystem: "com.hitch.WritingPolish", category: "replacement")
     private static var automationPermissionRetryAfterByBundleIdentifier: [String: Date] = [:]
 
+    /// Human-readable reason for the most recent failed replacement, for the caller to show.
+    private(set) static var lastFailureHint: String?
+
     private static func replacementPause(_ interval: TimeInterval) {
         guard interval > 0 else { return }
         usleep(useconds_t(interval * 1_000_000))
     }
 
     static func replaceSelection(in context: SelectionContext, with replacement: String) -> Bool {
+        lastFailureHint = nil
         if context.appName.lowercased().contains("outlook") {
             return replaceOutlookComposeText(in: context, with: replacement)
         }
@@ -54,20 +58,38 @@ enum TextReplacementService {
             return true
         }
 
+        // JavaScript from Apple Events may be disabled or Automation denied. Chrome keeps its
+        // live selection while inactive, so fall back to Accessibility, then a single paste.
+        if setSelectedTextDirectly(in: context, replacement: replacement) {
+            NSLog("WritingPolish: Chrome replace succeeded via Accessibility")
+            return true
+        }
+
+        if lastChromeJavaScriptFailedForPermission {
+            activateOriginalApp(context)
+            _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
+            replacementPause(0.25)
+            if pasteReplacement(into: context, replacement: replacement) {
+                NSLog("WritingPolish: Chrome replace attempted via plain paste (JavaScript unavailable)")
+                lastFailureHint = chromeSetupHint
+                return true
+            }
+        }
+
+        lastFailureHint = chromeSetupHint
         NSLog("WritingPolish: Chrome replace failed")
         return false
     }
 
+    private static let chromeSetupHint = "If this keeps failing in Chrome, open View > Developer > Allow JavaScript from Apple Events and allow WritingPolish under System Settings > Privacy & Security > Automation."
+
+    private static var lastChromeJavaScriptFailedForPermission = false
+
     private static func replaceChromiumViaPaste(in context: SelectionContext, replacement: String) -> Bool {
-        // Without a live selection range, Cmd+V usually pastes at the caret (or nowhere).
-        // Only use paste when we still have a selection range from AX, or after JS re-select.
-        let hasStoredRange = (context.selectedTextRange?.length ?? 0) > 0
-        if !hasStoredRange {
-            // Ask Chrome to re-select the original text, then paste.
-            if !reselectChromeTextViaJavaScript(in: context) {
-                logger.info("Chrome paste skipped — no selection range and JS reselect failed")
-                return false
-            }
+        // AX ranges for web content are unreliable, so always let the page re-select the text.
+        guard reselectChromeTextViaJavaScript(in: context) else {
+            logger.info("Chrome paste skipped — JS reselect failed")
+            return false
         }
 
         let pasteboard = NSPasteboard.general
@@ -77,11 +99,6 @@ enum TextReplacementService {
         activateOriginalApp(context)
         _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
         replacementPause(0.35)
-        if hasStoredRange {
-            restoreFocusAndSelection(context)
-            replacementPause(0.06)
-        }
-
         sendPasteKeystroke(to: context.appProcessIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
@@ -626,7 +643,16 @@ enum TextReplacementService {
             )
         )
         logger.info("Chrome JavaScript replace status=\(status ?? "nil", privacy: .public)")
-        return status == "OK"
+        guard status?.hasPrefix("OK") == true else {
+            return false
+        }
+
+        replacementPause(0.2)
+        let present = chromePageContainsText(in: context, text: replacement)
+        let originalGone = !chromePageContainsText(in: context, text: context.text)
+        let replacementContainsOriginal = SelectionTextMatching.valueContainsReplacement(replacement, replacement: context.text)
+        logger.info("Chrome JavaScript replace verify present=\(present) original_gone=\(originalGone)")
+        return present && (originalGone || replacementContainsOriginal)
     }
 
     private static func reselectChromeTextViaJavaScript(in context: SelectionContext) -> Bool {
@@ -660,9 +686,11 @@ enum TextReplacementService {
             for: bundleIdentifier,
             appName: context.appName
         ) else {
+            lastChromeJavaScriptFailedForPermission = true
             return nil
         }
 
+        lastChromeJavaScriptFailedForPermission = false
         let scriptSource = """
         tell application id "\(appleScriptEscaped(bundleIdentifier))"
             if not (exists window 1) then return "NO_WINDOW"
@@ -678,6 +706,8 @@ enum TextReplacementService {
 
         guard let result = scriptResult else {
             let message = (errorInfo?[NSAppleScript.errorMessage] as? String) ?? "unknown"
+            let errorNumber = errorInfo?[NSAppleScript.errorNumber] as? Int
+            lastChromeJavaScriptFailedForPermission = errorNumber == 12 || errorNumber == -1743 || errorNumber == -1744
             logger.info("Chrome JavaScript failed app=\(context.appName, privacy: .public) error=\(message, privacy: .public)")
             return nil
         }
@@ -763,6 +793,14 @@ enum TextReplacementService {
             return null;
           };
 
+          let target = "";
+          const describe = (element) => {
+            const id = element.id ? "#" + element.id : "";
+            const cls = typeof element.className === "string" && element.className
+              ? "." + element.className.trim().split(/\\s+/).slice(0, 2).join(".") : "";
+            return element.tagName.toLowerCase() + id + cls;
+          };
+
           const dispatchInput = (element, win) => {
             try {
               element.dispatchEvent(new win.InputEvent("input", {
@@ -801,11 +839,56 @@ enum TextReplacementService {
             return false;
           };
 
+
+          const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+
+          // Locates the original text across element boundaries (bold/links/paragraph breaks)
+          // and returns a DOM Range covering exactly that text.
+          const buildRangeIn = (doc, root) => {
+            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const segments = [];
+            let full = "";
+            let textNode = walker.nextNode();
+            while (textNode) {
+              segments.push({ node: textNode, start: full.length, length: textNode.nodeValue.length });
+              full += textNode.nodeValue;
+              textNode = walker.nextNode();
+            }
+            if (!segments.length) return null;
+
+            let start = full.indexOf(original);
+            let end = start >= 0 ? start + original.length : -1;
+            if (start < 0) {
+              const tokens = original.trim().split(/\\s+/).filter(Boolean).map(escapeRegExp);
+              if (!tokens.length) return null;
+              const match = new RegExp(tokens.join("\\s*")).exec(full);
+              if (!match) return null;
+              start = match.index;
+              end = start + match[0].length;
+            }
+
+            const locate = (offset, isEnd) => segments.find((segment) =>
+              isEnd
+                ? offset > segment.start && offset <= segment.start + segment.length
+                : offset >= segment.start && offset < segment.start + segment.length
+            );
+            const first = locate(start, false);
+            const last = locate(end, true);
+            if (!first || !last) return null;
+
+            const range = doc.createRange();
+            range.setStart(first.node, start - first.start);
+            range.setEnd(last.node, end - last.start);
+            return range;
+          };
+
           const replaceContentEditable = (root, win) => {
             if (!root) return false;
             const doc = win.document;
             const selection = win.getSelection ? win.getSelection() : null;
-            if (selection && selection.rangeCount > 0 && normalize(selection.toString()) === originalNormalized) {
+            const selectionInsideRoot = !!(selection && selection.rangeCount > 0
+              && root.contains(selection.getRangeAt(0).commonAncestorContainer));
+            if (selectionInsideRoot && normalize(selection.toString()) === originalNormalized) {
               root.focus();
               if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
                 return true;
@@ -840,44 +923,18 @@ enum TextReplacementService {
               return true;
             }
 
-            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
-            let node = walker.nextNode();
-            while (node) {
-              const range = findNormalizedRange(node.nodeValue, originalNormalized);
-              if (range) {
-                const domRange = doc.createRange();
-                domRange.setStart(node, range.start);
-                domRange.setEnd(node, range.end);
-                root.focus();
-                if (selection) {
-                  selection.removeAllRanges();
-                  selection.addRange(domRange);
-                }
-                if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  return true;
-                }
-                node.nodeValue = node.nodeValue.slice(0, range.start) + replacement + node.nodeValue.slice(range.end);
-                dispatchInput(root, win);
+            const matchedRange = buildRangeIn(doc, root);
+            if (matchedRange && selection) {
+              root.focus();
+              selection.removeAllRanges();
+              selection.addRange(matchedRange);
+              if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
                 return true;
               }
-              node = walker.nextNode();
-            }
-
-            // Cross-node fallback: select by matching full editable text substring via Selection API.
-            if (selection && rootText.includes(original)) {
-              const index = rootText.indexOf(original);
-              // Best effort: select all and insert when the editable is short / mostly the selection.
-              if (rootText.length <= original.length + 40) {
-                root.focus();
-                const range = doc.createRange();
-                range.selectNodeContents(root);
-                selection.removeAllRanges();
-                selection.addRange(range);
-                if (doc.execCommand && doc.execCommand("insertText", false, replacement)) {
-                  return true;
-                }
-              }
-              void index;
+              matchedRange.deleteContents();
+              matchedRange.insertNode(doc.createTextNode(replacement));
+              dispatchInput(root, win);
+              return true;
             }
 
             return false;
@@ -889,10 +946,10 @@ enum TextReplacementService {
               const active = doc.activeElement;
               if (active) {
                 if (active.tagName === "TEXTAREA" || active.tagName === "INPUT") {
-                  if (replaceTextControl(active, win)) return true;
+                  if (replaceTextControl(active, win)) { target = describe(active); return true; }
                 }
                 if (active.isContentEditable || active.getAttribute?.("contenteditable") === "true" || active.classList?.contains("ql-editor")) {
-                  if (replaceContentEditable(active, win)) return true;
+                  if (replaceContentEditable(active, win)) { target = describe(active); return true; }
                 }
                 if (active.tagName === "IFRAME" && active.contentWindow) {
                   if (replaceInWindow(active.contentWindow)) return true;
@@ -903,8 +960,9 @@ enum TextReplacementService {
                 .filter((element) => !element.classList?.contains("read-mode"));
               for (const candidate of candidates) {
                 if (candidate.tagName === "TEXTAREA" || candidate.tagName === "INPUT") {
-                  if (replaceTextControl(candidate, win)) return true;
+                  if (replaceTextControl(candidate, win)) { target = describe(candidate); return true; }
                 } else if (replaceContentEditable(candidate, win)) {
+                  target = describe(candidate);
                   return true;
                 }
               }
@@ -916,7 +974,7 @@ enum TextReplacementService {
             return false;
           };
 
-          return replaceInWindow(window) ? "OK" : "NO_MATCH";
+          return replaceInWindow(window) ? "OK " + target : "NO_MATCH";
         })();
         """
     }
@@ -927,6 +985,48 @@ enum TextReplacementService {
           const original = \(javaScriptStringLiteral(original));
           const normalize = (value) => String(value || "").replace(/\\s+/g, " ").trim();
           const originalNormalized = normalize(original);
+
+          const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\\]\\\\]/g, "\\\\$&");
+
+          // Locates the original text across element boundaries (bold/links/paragraph breaks)
+          // and returns a DOM Range covering exactly that text.
+          const buildRangeIn = (doc, root) => {
+            const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+            const segments = [];
+            let full = "";
+            let textNode = walker.nextNode();
+            while (textNode) {
+              segments.push({ node: textNode, start: full.length, length: textNode.nodeValue.length });
+              full += textNode.nodeValue;
+              textNode = walker.nextNode();
+            }
+            if (!segments.length) return null;
+
+            let start = full.indexOf(original);
+            let end = start >= 0 ? start + original.length : -1;
+            if (start < 0) {
+              const tokens = original.trim().split(/\\s+/).filter(Boolean).map(escapeRegExp);
+              if (!tokens.length) return null;
+              const match = new RegExp(tokens.join("\\s*")).exec(full);
+              if (!match) return null;
+              start = match.index;
+              end = start + match[0].length;
+            }
+
+            const locate = (offset, isEnd) => segments.find((segment) =>
+              isEnd
+                ? offset > segment.start && offset <= segment.start + segment.length
+                : offset >= segment.start && offset < segment.start + segment.length
+            );
+            const first = locate(start, false);
+            const last = locate(end, true);
+            if (!first || !last) return null;
+
+            const range = doc.createRange();
+            range.setStart(first.node, start - first.start);
+            range.setEnd(last.node, end - last.start);
+            return range;
+          };
 
           const selectInWindow = (win) => {
             try {
@@ -962,12 +1062,10 @@ enum TextReplacementService {
                     return true;
                   }
                 } else {
-                  const text = candidate.innerText || candidate.textContent || "";
-                  if (normalize(text).includes(originalNormalized)) {
+                  const range = buildRangeIn(doc, candidate);
+                  if (range) {
                     candidate.focus();
                     const selection = win.getSelection();
-                    const range = doc.createRange();
-                    range.selectNodeContents(candidate);
                     selection.removeAllRanges();
                     selection.addRange(range);
                     return true;
@@ -998,6 +1096,10 @@ enum TextReplacementService {
               const doc = win.document;
               const bodyText = doc.body ? (doc.body.innerText || doc.body.textContent || "") : "";
               if (normalize(bodyText).includes(needleNormalized)) return true;
+              const controls = doc.querySelectorAll("textarea,input:not([type=password])");
+              for (const control of controls) {
+                if (normalize(control.value).includes(needleNormalized)) return true;
+              }
               for (let index = 0; index < win.frames.length; index += 1) {
                 if (search(win.frames[index])) return true;
               }
