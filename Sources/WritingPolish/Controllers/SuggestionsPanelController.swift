@@ -27,6 +27,7 @@ private final class FirstMouseHostingView<Content: View>: NSHostingView<Content>
 final class SuggestionPanelModel: ObservableObject {
     @Published var originalText: String = ""
     @Published var appName: String = ""
+    @Published var apiName: String = ""
     @Published var isLoading: Bool = false
     @Published var suggestions: [String] = []
     @Published var errorMessage: String?
@@ -46,6 +47,7 @@ final class SuggestionsPanelController {
     var onCopy: ((String) -> Void)?
     var onRetry: ((SelectionContext) -> Void)?
     var onOpenSettings: (() -> Void)?
+    var onSwitchAPI: ((SelectionContext) -> Void)?
     private(set) var context: SelectionContext?
 
     private let panel: NSPanel
@@ -84,11 +86,21 @@ final class SuggestionsPanelController {
                 onOpenSettings: { [weak self] in
                     self?.onOpenSettings?()
                 },
+                onSwitchAPI: { [weak self] in
+                    guard let self, let context = self.context else {
+                        return
+                    }
+                    self.onSwitchAPI?(context)
+                },
                 onClose: { [weak self] in
                     self?.close()
                 }
             )
         )
+    }
+
+    func setAPIName(_ name: String) {
+        model.apiName = name
     }
 
     func showLoading(for context: SelectionContext) {

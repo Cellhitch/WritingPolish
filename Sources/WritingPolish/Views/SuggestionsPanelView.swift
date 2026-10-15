@@ -8,6 +8,7 @@ struct SuggestionsPanelView: View {
     let onCopy: (String) -> Void
     let onRetry: () -> Void
     let onOpenSettings: () -> Void
+    let onSwitchAPI: () -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -99,6 +100,22 @@ struct SuggestionsPanelView: View {
                     .foregroundStyle(.secondary)
             }
             Spacer()
+            Button(action: onSwitchAPI) {
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.triangle.2.circlepath")
+                        .font(.system(size: 10.5, weight: .semibold))
+                    Text(model.apiName)
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                }
+                .foregroundStyle(Color(red: 0.04, green: 0.58, blue: 0.64))
+                .padding(.horizontal, 9)
+                .frame(height: 24)
+                .background(Capsule().fill(Color.primary.opacity(0.06)))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isLoading)
+            .help("Switch API and retry")
             Button(action: onClose) {
                 Image(systemName: "xmark")
                     .font(.system(size: 13, weight: .semibold))

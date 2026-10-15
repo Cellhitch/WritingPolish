@@ -1,7 +1,18 @@
 import Foundation
 
+struct APIProfile: Equatable {
+    var name: String
+    var endpoint: String
+    var model: String
+    var apiKey: String
+}
+
 final class AppSettings: ObservableObject {
+    static let profileCount = 2
+
     private enum Keys {
+        static let activeProfile = "llm.activeProfile"
+        static let name = "llm.name"
         static let endpoint = "llm.endpoint"
         static let model = "llm.model"
         static let prompt = "llm.prompt"
@@ -20,35 +31,79 @@ final class AppSettings: ObservableObject {
 
     private let defaults: UserDefaults
 
-    @Published var endpoint: String
-    @Published var model: String
+    @Published var profiles: [APIProfile]
+    @Published var activeProfileIndex: Int {
+        didSet { defaults.set(activeProfileIndex, forKey: Keys.activeProfile) }
+    }
     @Published var promptOne: String
     @Published var promptTwo: String
-    @Published var apiKey: String
     @Published var isSelectionHelperEnabled: Bool
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
-        endpoint = defaults.string(forKey: Keys.endpoint)
-            ?? "https://api.openai.com/v1/chat/completions"
-        model = defaults.string(forKey: Keys.model)
-            ?? "gpt-4.1-mini"
+        var first = APIProfile(
+            name: defaults.string(forKey: Self.key(Keys.name, 0)) ?? "API 1",
+            endpoint: defaults.string(forKey: Keys.endpoint)
+                ?? "https://api.openai.com/v1/chat/completions",
+            model: defaults.string(forKey: Keys.model) ?? "gpt-4.1-mini",
+            apiKey: KeychainStore.loadAPIKey(index: 0)
+        )
+        if let devKey = ProcessInfo.processInfo.environment["WRITING_POLISH_API_KEY"], !devKey.isEmpty {
+            first.apiKey = devKey
+        }
+        let second = APIProfile(
+            name: defaults.string(forKey: Self.key(Keys.name, 1)) ?? "API 2",
+            endpoint: defaults.string(forKey: Self.key(Keys.endpoint, 1))
+                ?? "https://api.deepseek.com/v1/chat/completions",
+            model: defaults.string(forKey: Self.key(Keys.model, 1)) ?? "deepseek-chat",
+            apiKey: KeychainStore.loadAPIKey(index: 1)
+        )
+        profiles = [first, second]
+        let storedIndex = defaults.integer(forKey: Keys.activeProfile)
+        activeProfileIndex = (0..<Self.profileCount).contains(storedIndex) ? storedIndex : 0
         promptOne = defaults.string(forKey: Keys.promptOne)
             ?? defaults.string(forKey: Keys.prompt)
             ?? Self.defaultPromptOne
         promptTwo = defaults.string(forKey: Keys.promptTwo)
             ?? Self.defaultPromptTwo
-        if let devKey = ProcessInfo.processInfo.environment["WRITING_POLISH_API_KEY"], !devKey.isEmpty {
-            apiKey = devKey
-        } else {
-            apiKey = KeychainStore.loadAPIKey()
-        }
-
         if defaults.object(forKey: Keys.selectionHelperEnabled) == nil {
             isSelectionHelperEnabled = true
         } else {
             isSelectionHelperEnabled = defaults.bool(forKey: Keys.selectionHelperEnabled)
         }
+    }
+
+    private static func key(_ base: String, _ index: Int) -> String {
+        index == 0 ? base : "\(base).\(index + 1)"
+    }
+
+    var activeProfile: APIProfile {
+        get { profiles[activeProfileIndex] }
+        set { profiles[activeProfileIndex] = newValue }
+    }
+
+    var endpoint: String {
+        get { activeProfile.endpoint }
+        set { activeProfile.endpoint = newValue }
+    }
+
+    var model: String {
+        get { activeProfile.model }
+        set { activeProfile.model = newValue }
+    }
+
+    var apiKey: String {
+        get { activeProfile.apiKey }
+        set { activeProfile.apiKey = newValue }
+    }
+
+    var activeProfileName: String {
+        let trimmed = activeProfile.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? "API \(activeProfileIndex + 1)" : trimmed
+    }
+
+    func switchToNextProfile() {
+        activeProfileIndex = (activeProfileIndex + 1) % Self.profileCount
     }
 
     var hasAPIKey: Bool {
@@ -57,13 +112,17 @@ final class AppSettings: ObservableObject {
 
     func save() throws {
         try validate()
-        defaults.set(endpoint.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.endpoint)
-        defaults.set(model.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.model)
+        for (index, profile) in profiles.enumerated() {
+            defaults.set(profile.name.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.key(Keys.name, index))
+            defaults.set(profile.endpoint.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.key(Keys.endpoint, index))
+            defaults.set(profile.model.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Self.key(Keys.model, index))
+            KeychainStore.saveAPIKey(profile.apiKey.trimmingCharacters(in: .whitespacesAndNewlines), index: index)
+        }
+        defaults.set(activeProfileIndex, forKey: Keys.activeProfile)
         defaults.set(resolvedPromptOne, forKey: Keys.promptOne)
         defaults.set(resolvedPromptTwo, forKey: Keys.promptTwo)
         defaults.set(resolvedPromptOne, forKey: Keys.prompt)
         defaults.set(isSelectionHelperEnabled, forKey: Keys.selectionHelperEnabled)
-        KeychainStore.saveAPIKey(apiKey.trimmingCharacters(in: .whitespacesAndNewlines))
     }
 
     func validate() throws {

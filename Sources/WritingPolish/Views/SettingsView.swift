@@ -18,6 +18,18 @@ struct SettingsView: View {
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
+                    Picker("Active API", selection: $settings.activeProfileIndex) {
+                        ForEach(0..<AppSettings.profileCount, id: \.self) { index in
+                            Text(settings.profiles[index].name.isEmpty ? "API \(index + 1)" : settings.profiles[index].name)
+                                .tag(index)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    labeledTextField("Profile name", text: Binding(
+                        get: { settings.activeProfile.name },
+                        set: { settings.activeProfile.name = $0 }
+                    ))
                     labeledTextField("API endpoint", text: $settings.endpoint)
                     labeledTextField("Model", text: $settings.model)
 

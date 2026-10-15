@@ -166,6 +166,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.improve(context)
         }
 
+        suggestionsPanelController.onSwitchAPI = { [weak self] context in
+            guard let self else { return }
+            self.settings.switchToNextProfile()
+            self.improve(context)
+        }
         suggestionsPanelController.onOpenSettings = { [weak self] in
             self?.openSettingsWindow()
         }
@@ -189,6 +194,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func improve(_ context: SelectionContext) {
         floatingButtonController.hide()
+        suggestionsPanelController.setAPIName(settings.activeProfileName)
         suggestionsPanelController.showLoading(for: context)
 
         do {
