@@ -33,11 +33,17 @@ final class SuggestionPanelModel: ObservableObject {
     @Published var errorMessage: String?
     @Published var panelSize: CGSize = SuggestionsPanelController.Layout.loadingSize
     @Published var selectedSuggestionIndex: Int?
+    @Published var customMode = false
+    @Published var customInput = ""
+    @Published var customPrompt = ""
+    @Published var customResults: [String] = []
+    @Published var customLoading = false
+    @Published var customError: String?
 }
 
 final class SuggestionsPanelController {
     enum Layout {
-        static let width: CGFloat = 560
+        static let width: CGFloat = 460
         static let minHeight: CGFloat = 230
         static let loadingSize = CGSize(width: width, height: 200)
         static let screenMargin: CGFloat = 16
@@ -48,6 +54,7 @@ final class SuggestionsPanelController {
     var onRetry: ((SelectionContext) -> Void)?
     var onOpenSettings: (() -> Void)?
     var onSwitchAPI: ((SelectionContext) -> Void)?
+    var onCustom: ((SelectionContext, String, String) -> Void)?
     private(set) var context: SelectionContext?
 
     private let panel: NSPanel
@@ -92,6 +99,12 @@ final class SuggestionsPanelController {
                     }
                     self.onSwitchAPI?(context)
                 },
+                onCustom: { [weak self] input, prompt in
+                    guard let self, let context = self.context else { return }
+                    self.model.customLoading = true
+                    self.model.customError = nil
+                    self.onCustom?(context, input, prompt)
+                },
                 onClose: { [weak self] in
                     self?.close()
                 }
@@ -105,12 +118,18 @@ final class SuggestionsPanelController {
 
     func showLoading(for context: SelectionContext) {
         self.context = context
-        model.originalText = context.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        model.originalText = context.text
         model.appName = context.appName
         model.isLoading = true
         model.suggestions = []
         model.errorMessage = nil
         model.selectedSuggestionIndex = nil
+        model.customMode = false
+        model.customInput = context.text
+        model.customPrompt = ""
+        model.customResults = []
+        model.customLoading = false
+        model.customError = nil
         model.panelSize = Layout.loadingSize
         showNearMouse(context.mouseLocation, size: model.panelSize)
     }
@@ -120,12 +139,20 @@ final class SuggestionsPanelController {
         model.isLoading = false
         model.errorMessage = nil
         model.suggestions = visibleSuggestions
-        model.selectedSuggestionIndex = nil
+        model.selectedSuggestionIndex = visibleSuggestions.isEmpty ? nil : 0
 
         let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
         model.panelSize = preferredPanelSize(for: visibleSuggestions, near: mouse)
         showNearMouse(mouse, size: model.panelSize)
         installKeyboardMonitor()
+    }
+
+    func showCustomEntry(for context: SelectionContext) {
+        showLoading(for: context)
+        model.isLoading = false
+        model.customMode = true
+        model.panelSize = preferredPanelSize(for: [], near: context.mouseLocation)
+        showNearMouse(context.mouseLocation, size: model.panelSize)
     }
 
     func showError(_ message: String) {
@@ -139,6 +166,21 @@ final class SuggestionsPanelController {
         showNearMouse(mouse, size: model.panelSize)
     }
 
+    func showCustomResults(_ results: [String], for context: SelectionContext) {
+        guard self.context?.appProcessIdentifier == context.appProcessIdentifier,
+              self.context?.text == context.text else { return }
+        model.customLoading = false
+        model.customResults = results
+        model.customError = nil
+    }
+
+    func showCustomError(_ message: String, for context: SelectionContext) {
+        guard self.context?.appProcessIdentifier == context.appProcessIdentifier,
+              self.context?.text == context.text else { return }
+        model.customLoading = false
+        model.customError = message
+    }
+
     func close() {
         removeKeyboardMonitor()
         panel.orderOut(nil)
@@ -148,7 +190,7 @@ final class SuggestionsPanelController {
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, !model.suggestions.isEmpty else {
+            guard let self, !model.suggestions.isEmpty, !model.customMode else {
                 return event
             }
 
@@ -208,12 +250,8 @@ final class SuggestionsPanelController {
         let maxHeight = max(Layout.minHeight, screenHeight - (Layout.screenMargin * 2))
         let textWidth = Layout.width - 54
 
-        let rowsHeight = suggestions.reduce(CGFloat.zero) { total, suggestion in
-            total + estimatedTextHeight(suggestion, width: textWidth)
-                + 94
-        }
-        let interRowSpacing = CGFloat(max(0, suggestions.count - 1)) * 10
-        let desiredHeight = 52 + rowsHeight + interRowSpacing + 22
+        let textHeight = suggestions.map { estimatedTextHeight($0, width: textWidth) }.max() ?? 0
+        let desiredHeight = max(420, 52 + textHeight + 180)
 
         return CGSize(
             width: Layout.width,

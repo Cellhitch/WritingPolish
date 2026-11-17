@@ -4,13 +4,14 @@ import SwiftUI
 final class FloatingButtonController {
     var onImproveClick: ((SelectionContext) -> Void)?
     var onQuickReplaceClick: ((SelectionContext) -> Void)?
+    var onCustomClick: ((SelectionContext) -> Void)?
 
     private let panel: NSPanel
     private var context: SelectionContext?
 
     init() {
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 96, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: 144, height: 48),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -29,6 +30,10 @@ final class FloatingButtonController {
                 },
                 onQuickReplace: { [weak self] in
                     self?.triggerQuickReplace()
+                },
+                onCustom: { [weak self] in
+                    guard let self, let context = self.context else { return }
+                    self.onCustomClick?(context)
                 }
             )
         )
@@ -40,12 +45,17 @@ final class FloatingButtonController {
     func show(for context: SelectionContext) {
         self.context = context
 
-        let size = NSSize(width: 96, height: 48)
+        let size = NSSize(width: 144, height: 48)
         let mouse = context.mouseLocation
+        let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.visibleFrame
+            ?? NSScreen.main?.visibleFrame
+            ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let x = min(max(mouse.x + 12, screen.minX), max(screen.minX, screen.maxX - size.width))
+        let y = min(max(mouse.y - size.height, screen.minY), max(screen.minY, screen.maxY - size.height))
         panel.setFrame(
             NSRect(
-                x: mouse.x + 12,
-                y: max(mouse.y - 48, 0),
+                x: x,
+                y: y,
                 width: size.width,
                 height: size.height
             ),

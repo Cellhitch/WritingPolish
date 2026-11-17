@@ -3,6 +3,7 @@ import SwiftUI
 struct FloatingButtonView: View {
     let onImprove: () -> Void
     let onQuickReplace: () -> Void
+    let onCustom: () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
@@ -19,8 +20,11 @@ struct FloatingButtonView: View {
             ) {
                 onQuickReplace()
             }
+            sparkButton(systemImage: "text.bubble", help: "Use a custom instruction") {
+                onCustom()
+            }
         }
-        .frame(width: 96, height: 48)
+        .frame(width: 144, height: 48)
         .background(Color.clear)
     }
 

@@ -9,6 +9,7 @@ struct SuggestionsPanelView: View {
     let onRetry: () -> Void
     let onOpenSettings: () -> Void
     let onSwitchAPI: () -> Void
+    let onCustom: (String, String) -> Void
     let onClose: () -> Void
 
     var body: some View {
@@ -36,12 +37,30 @@ struct SuggestionsPanelView: View {
                     .padding(12)
             } else {
                 ScrollView {
-                    VStack(alignment: .leading, spacing: 10) {
-                        ForEach(Array(model.suggestions.enumerated()), id: \.offset) { index, suggestion in
-                            suggestionRow(index: index, suggestion: suggestion)
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text("Suggestions")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            ForEach(Array(model.suggestions.enumerated()), id: \.offset) { index, _ in
+                                Button("Option \(index + 1)") {
+                                    model.customMode = false
+                                    model.selectedSuggestionIndex = index
+                                }
+                                .buttonStyle(.bordered)
+                                .tint(model.selectedSuggestionIndex == index ? .teal : .secondary)
+                            }
+                            Button("Custom") { model.customMode = true }
+                                .buttonStyle(.bordered)
+                                .tint(model.customMode ? .teal : .secondary)
+                        }
+                        if model.customMode {
+                            customEditor
+                        } else if let index = model.selectedSuggestionIndex, model.suggestions.indices.contains(index) {
+                            suggestionRow(index: index, suggestion: model.suggestions[index])
                         }
                     }
-                    .padding(12)
+                    .padding(16)
                 }
             }
         }
@@ -56,6 +75,47 @@ struct SuggestionsPanelView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .stroke(Color.primary.opacity(0.07))
         )
+    }
+
+    private var customEditor: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("Text to use").font(.caption).foregroundStyle(.secondary)
+            TextEditor(text: $model.customInput).frame(height: 75).overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.secondary.opacity(0.3)))
+                .onChange(of: model.customInput) { _ in model.customResults = [] }
+                .disabled(model.customLoading)
+            Text("Your instruction").font(.caption).foregroundStyle(.secondary)
+            HStack {
+                Text("Uses your default Custom prompt from Settings.").font(.caption).foregroundStyle(.secondary)
+                Button("Settings", action: onOpenSettings).buttonStyle(.link).font(.caption)
+            }
+            TextField("e.g. Make this more polite", text: $model.customPrompt)
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: model.customPrompt) { _ in model.customResults = [] }
+                .disabled(model.customLoading)
+            HStack {
+                if model.customLoading { ProgressView().controlSize(.small) }
+                Spacer()
+                Button("Generate") { onCustom(model.customInput, model.customPrompt) }
+                    .disabled(model.customLoading || model.customInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || model.customInput.count > 4000 || model.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+            if model.customInput.count > 4000 { Text("Use 4,000 characters or fewer.").font(.caption).foregroundStyle(.red) }
+            if let error = model.customError { Text(error).foregroundStyle(.red).font(.caption) }
+            ForEach(Array(model.customResults.enumerated()), id: \.offset) { index, result in
+                Divider()
+                Text("Result \(index + 1)").font(.caption).foregroundStyle(.secondary)
+                Text(result).textSelection(.enabled)
+                HStack {
+                    Spacer()
+                    Button("Copy") { onCopy(result) }
+                    Button("Replace") { onUse(result) }
+                        .disabled(model.originalText.isEmpty || model.customInput != model.originalText)
+                }
+            }
+            if model.customInput != model.originalText {
+                Text("Edited text can be copied; replacement is available for the original selection.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
     }
 
     private var header: some View {
@@ -114,7 +174,7 @@ struct SuggestionsPanelView: View {
                 .background(Capsule().fill(Color.primary.opacity(0.06)))
             }
             .buttonStyle(.plain)
-            .disabled(model.isLoading)
+            .disabled(model.isLoading || model.customMode)
             .help("Switch API and retry")
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -129,29 +189,7 @@ struct SuggestionsPanelView: View {
     }
 
     private func suggestionRow(index: Int, suggestion: String) -> some View {
-        let isSelected = model.selectedSuggestionIndex == index
-
         return VStack(alignment: .leading, spacing: 0) {
-            Text("Option \(index + 1)")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(.white)
-                .padding(.horizontal, 9)
-                .padding(.vertical, 3)
-                .background(
-                    RoundedRectangle(cornerRadius: 7, style: .continuous)
-                        .fill(
-                            LinearGradient(
-                                colors: [
-                                    Color(red: 0.06, green: 0.72, blue: 0.76),
-                                    Color(red: 0.34, green: 0.80, blue: 0.46)
-                                ],
-                                startPoint: .topLeading,
-                                endPoint: .bottomTrailing
-                            )
-                        )
-                )
-                .padding(.bottom, 10)
-
             Text(suggestion)
                 .font(.system(size: 14, weight: .regular))
                 .lineLimit(nil)
@@ -166,40 +204,20 @@ struct SuggestionsPanelView: View {
                 .padding(.bottom, 8)
 
             HStack(alignment: .center, spacing: 8) {
-                Label("More natural  •  Clearer  •  Concise", systemImage: "sparkles")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .labelStyle(.titleAndIcon)
-
                 Spacer(minLength: 0)
-
-                ActionButton(title: "Replace", systemImageName: "checkmark", isPrimary: true) {
-                    NSLog("WritingPolish: Replace AppKit button fired (suggestion len=%d)", suggestion.count)
-                    onUse(suggestion)
-                }
-                .disabled(!isSelected)
 
                 ActionButton(title: "Copy", systemImageName: "doc.on.doc", isPrimary: false) {
                     onCopy(suggestion)
                 }
+                ActionButton(title: "Replace", systemImageName: "checkmark", isPrimary: true) {
+                    onUse(suggestion)
+                }
             }
+            Text("Check the original text before replacing.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 10)
         }
-        .padding(11)
-        .background(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .fill(Color.white.opacity(0.62))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .stroke(isSelected ? Color(red: 0.04, green: 0.70, blue: 0.75).opacity(0.75) : Color.primary.opacity(0.065))
-        )
-        .shadow(color: .black.opacity(0.035), radius: 5, x: 0, y: 2)
-        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .onTapGesture {
-            model.selectedSuggestionIndex = index
-        }
-        .help(isSelected ? "Ready to replace selected text" : "Select this suggestion before replacing")
     }
 
     private func errorView(_ message: String) -> some View {

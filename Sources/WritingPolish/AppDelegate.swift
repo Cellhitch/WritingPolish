@@ -113,6 +113,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         improveItem.target = self
         menu.addItem(improveItem)
 
+        let customItem = NSMenuItem(title: "Custom Instruction...", action: #selector(customFromMenu), keyEquivalent: "")
+        customItem.target = self
+        menu.addItem(customItem)
+
         let quickReplaceItem = NSMenuItem(
             title: "Quick Replace (Option 2)",
             action: #selector(quickReplaceFromMenu),
@@ -153,6 +157,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             self?.quickReplace(context)
         }
 
+        floatingButtonController.onCustomClick = { [weak self] context in
+            guard let self else { return }
+            self.floatingButtonController.hide()
+            self.currentTask?.cancel()
+            self.suggestionsPanelController.setAPIName(self.settings.activeProfileName)
+            self.suggestionsPanelController.showCustomEntry(for: context)
+        }
+
         suggestionsPanelController.onUse = { [weak self] suggestion in
             self?.replaceSelection(with: suggestion)
         }
@@ -164,6 +176,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         suggestionsPanelController.onRetry = { [weak self] context in
             self?.improve(context)
+        }
+
+        suggestionsPanelController.onCustom = { [weak self] context, input, prompt in
+            guard let self else { return }
+            do { try self.settings.validate() } catch {
+                self.suggestionsPanelController.showCustomError(error.localizedDescription, for: context)
+                return
+            }
+            self.currentTask?.cancel()
+            let client = LLMClient(settings: self.settings)
+            self.currentTask = Task {
+                do {
+                    let results = try await self.withTimeout(seconds: 35) {
+                        try await client.improve(text: input, customPrompt: prompt)
+                    }
+                    guard !Task.isCancelled else { return }
+                    await MainActor.run { self.suggestionsPanelController.showCustomResults(results, for: context) }
+                } catch {
+                    if self.isCancellation(error) { return }
+                    await MainActor.run { self.suggestionsPanelController.showCustomError(error.localizedDescription, for: context) }
+                }
+            }
         }
 
         suggestionsPanelController.onSwitchAPI = { [weak self] context in
@@ -302,12 +336,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showQuickReplaceError(_ message: String) {
+    private func showQuickReplaceError(_ message: String, suggestion: String? = nil) {
         let alert = NSAlert()
         alert.messageText = "WritingPolish"
         alert.informativeText = message
         alert.alertStyle = .warning
-        alert.runModal()
+        if suggestion != nil { alert.addButton(withTitle: "Copy Suggestion") }
+        alert.addButton(withTitle: "Close")
+        if alert.runModal() == .alertFirstButtonReturn, let suggestion {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(suggestion, forType: .string)
+        }
     }
 
     private func replaceSelection(with suggestion: String) {
@@ -368,11 +407,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 guard let self else { return }
                 if !replaced {
                     self.selectionMonitor.isPasteInProgress = false
-                    var message = "Could not replace the selected text in \(context.appName). Try Improve Selection and tap Replace, or keep the text selected."
+                    var message = "Could not confirm replacement in \(context.appName). Check the original text before trying again."
                     if let hint = TextReplacementService.lastFailureHint {
                         message += "\n\n" + hint
                     }
-                    self.showQuickReplaceError(message)
+                    self.showQuickReplaceError(message, suggestion: suggestion)
                 }
             }
         }
@@ -410,6 +449,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func improveFromMenu() {
         triggerFromManualEntry(mode: .improve)
+    }
+
+    @objc private func customFromMenu() {
+        floatingButtonController.hide()
+        selectionMonitor.captureCurrentSelection { [weak self] captured in
+            guard let self, let context = captured ?? self.makeFallbackContext(text: "") else { return }
+            self.currentTask?.cancel()
+            self.suggestionsPanelController.setAPIName(self.settings.activeProfileName)
+            self.suggestionsPanelController.showCustomEntry(for: context)
+        }
     }
 
     @objc private func quickReplaceFromMenu() {

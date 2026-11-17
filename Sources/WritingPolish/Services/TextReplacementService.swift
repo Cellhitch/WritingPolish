@@ -25,10 +25,6 @@ enum TextReplacementService {
             return replaceChromiumSelection(in: context, with: replacement)
         }
 
-        if setSelectedTextDirectly(in: context, replacement: replacement) {
-            return true
-        }
-
         return pasteReplacement(into: context, replacement: replacement)
     }
 
@@ -93,8 +89,7 @@ enum TextReplacementService {
         }
 
         let pasteboard = NSPasteboard.general
-        let previousString = pasteboard.string(forType: .string)
-        setPasteboardOnMain(pasteboard, string: replacement)
+        let clipboard = setPasteboardOnMain(pasteboard, string: replacement)
 
         activateOriginalApp(context)
         _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
@@ -102,7 +97,7 @@ enum TextReplacementService {
         sendPasteKeystroke(to: context.appProcessIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            restorePasteboardOnMain(pasteboard, previousString: previousString)
+            restorePasteboardOnMain(pasteboard, snapshot: clipboard)
         }
 
         // Best-effort: verify via JS that original is gone / replacement present.
@@ -280,9 +275,7 @@ enum TextReplacementService {
         storedRange: CFRange?
     ) -> Bool {
         let pasteboard = NSPasteboard.general
-        let previousString = pasteboard.string(forType: .string)
-
-        setPasteboardOnMain(pasteboard, string: replacement)
+        let clipboard = setPasteboardOnMain(pasteboard, string: replacement)
 
         guard restoreOutlookSelectionRange(
             composeElement: composeElement,
@@ -290,7 +283,7 @@ enum TextReplacementService {
             storedRange: storedRange
         ) else {
             NSLog("WritingPolish: Outlook paste failed — could not restore selection range")
-            restorePasteboardOnMain(pasteboard, previousString: previousString)
+            restorePasteboardOnMain(pasteboard, snapshot: clipboard)
             return false
         }
 
@@ -298,7 +291,7 @@ enum TextReplacementService {
         sendPasteKeystroke(to: processIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            restorePasteboardOnMain(pasteboard, previousString: previousString)
+            restorePasteboardOnMain(pasteboard, snapshot: clipboard)
         }
 
         return outlookReplaceVerifiedWithRetry(
@@ -329,19 +322,17 @@ enum TextReplacementService {
         return false
     }
 
-    private static func setPasteboardOnMain(_ pasteboard: NSPasteboard, string: String) {
+    private static func setPasteboardOnMain(_ pasteboard: NSPasteboard, string: String) -> ClipboardSnapshot {
+        var snapshot: ClipboardSnapshot!
         runOnMainThread {
-            pasteboard.clearContents()
-            pasteboard.setString(string, forType: .string)
+            snapshot = ClipboardSnapshot.replace(on: pasteboard, with: string)
         }
+        return snapshot
     }
 
-    private static func restorePasteboardOnMain(_ pasteboard: NSPasteboard, previousString: String?) {
+    private static func restorePasteboardOnMain(_ pasteboard: NSPasteboard, snapshot: ClipboardSnapshot) {
         runOnMainThread {
-            pasteboard.clearContents()
-            if let previousString {
-                pasteboard.setString(previousString, forType: .string)
-            }
+            snapshot.restore(on: pasteboard)
         }
     }
 
@@ -406,7 +397,9 @@ enum TextReplacementService {
                 kAXSelectedTextRangeAttribute as CFString,
                 rangeValue
             )
-            if result == .success {
+            if result == .success,
+               let selected = copyAttribute(kAXSelectedTextAttribute as CFString, from: composeElement) as? String,
+               SelectionTextMatching.selectionTextsMatch(selected, original) {
                 return true
             }
         }
@@ -428,10 +421,9 @@ enum TextReplacementService {
 
         if let selected = copyAttribute(kAXSelectedTextAttribute as CFString, from: composeElement) as? String {
             return SelectionTextMatching.selectionTextsMatch(selected, original)
-                || !selected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         }
 
-        return true
+        return false
     }
 
     private static func outlookReplaceVerified(
@@ -578,26 +570,32 @@ enum TextReplacementService {
     }
 
     private static func pasteReplacement(into context: SelectionContext, replacement: String) -> Bool {
-        let pasteboard = NSPasteboard.general
-        let previousString = pasteboard.string(forType: .string)
-        setPasteboardOnMain(pasteboard, string: replacement)
-        logger.info("Paste fallback prepared app=\(context.appName, privacy: .public) replacement_len=\(replacement.count)")
-
         activateOriginalApp(context)
-        _ = waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8)
+        guard waitForFrontmostApp(processIdentifier: context.appProcessIdentifier, timeout: 0.8) else {
+            lastFailureHint = "The original app could not be brought to the foreground."
+            return false
+        }
 
         let pasteDelay: Double = isBrowser(context) ? 0.85 : 0.55
         replacementPause(pasteDelay)
-        restoreFocusAndSelection(context)
+        guard restoreFocusAndSelection(context) else {
+            lastFailureHint = "The original selection could not be verified. Select the text again or copy the suggestion."
+            return false
+        }
+        let pasteboard = NSPasteboard.general
+        let clipboard = setPasteboardOnMain(pasteboard, string: replacement)
         replacementPause(0.06)
         sendPasteKeystroke(to: context.appProcessIdentifier)
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) {
-            restorePasteboardOnMain(pasteboard, previousString: previousString)
+            restorePasteboardOnMain(pasteboard, snapshot: clipboard)
             logger.info("Paste fallback restored pasteboard")
         }
 
-        return true
+        replacementPause(0.2)
+        if valueReflectsReplacement(context, replacement: replacement) { return true }
+        lastFailureHint = "The paste was sent, but its result could not be verified. Check the text before trying again."
+        return false
     }
 
     private static func isBrowser(_ context: SelectionContext) -> Bool {
@@ -1036,14 +1034,6 @@ enum TextReplacementService {
                 const value = active.value || "";
                 let start = value.indexOf(original);
                 let end = start >= 0 ? start + original.length : -1;
-                if (start < 0) {
-                  // normalized search
-                  const collapsed = value.replace(/\\s+/g, " ");
-                  const idx = collapsed.indexOf(originalNormalized);
-                  if (idx >= 0) {
-                    start = 0; end = value.length;
-                  }
-                }
                 if (start >= 0 && end > start) {
                   active.focus();
                   active.setSelectionRange(start, end);
@@ -1202,7 +1192,7 @@ enum TextReplacementService {
         }
     }
 
-    private static func restoreFocusAndSelection(_ context: SelectionContext) {
+    private static func restoreFocusAndSelection(_ context: SelectionContext) -> Bool {
         let appElement = AXUIElementCreateApplication(context.appProcessIdentifier)
 
         // Focus the element first
@@ -1224,15 +1214,9 @@ enum TextReplacementService {
                 )
                 logger.info("Restore selection range result=\(rangeResult.rawValue)")
             }
-        } else {
-            // No stored range — try selecting the original text by value so paste replaces it
-            _ = AXUIElementSetAttributeValue(
-                context.focusedElement,
-                kAXSelectedTextAttribute as CFString,
-                context.text as CFTypeRef
-            )
-            logger.info("Restore selection fallback: wrote original text as selected text")
         }
+        guard let selected = copyAttribute(kAXSelectedTextAttribute as CFString, from: context.focusedElement) as? String else { return false }
+        return selected == context.text
     }
 
     private static func valueReflectsReplacement(_ context: SelectionContext, replacement: String) -> Bool {

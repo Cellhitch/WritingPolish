@@ -18,6 +18,7 @@ final class AppSettings: ObservableObject {
         static let prompt = "llm.prompt"
         static let promptOne = "llm.prompt.one"
         static let promptTwo = "llm.prompt.two"
+        static let customPrompt = "llm.prompt.custom"
         static let selectionHelperEnabled = "selectionHelper.enabled"
     }
 
@@ -29,6 +30,8 @@ final class AppSettings: ObservableObject {
     Rewrite the selected English to sound more fluent, clear, and professional while keeping the original meaning.
     """
 
+    static let defaultCustomPrompt = "Follow the user's instruction for the supplied text, preserving its meaning unless instructed otherwise."
+
     private let defaults: UserDefaults
 
     @Published var profiles: [APIProfile]
@@ -37,6 +40,7 @@ final class AppSettings: ObservableObject {
     }
     @Published var promptOne: String
     @Published var promptTwo: String
+    @Published var customPrompt: String
     @Published var isSelectionHelperEnabled: Bool
 
     init(defaults: UserDefaults = .standard) {
@@ -66,6 +70,7 @@ final class AppSettings: ObservableObject {
             ?? Self.defaultPromptOne
         promptTwo = defaults.string(forKey: Keys.promptTwo)
             ?? Self.defaultPromptTwo
+        customPrompt = defaults.string(forKey: Keys.customPrompt) ?? Self.defaultCustomPrompt
         if defaults.object(forKey: Keys.selectionHelperEnabled) == nil {
             isSelectionHelperEnabled = true
         } else {
@@ -121,6 +126,7 @@ final class AppSettings: ObservableObject {
         defaults.set(activeProfileIndex, forKey: Keys.activeProfile)
         defaults.set(resolvedPromptOne, forKey: Keys.promptOne)
         defaults.set(resolvedPromptTwo, forKey: Keys.promptTwo)
+        defaults.set(customPrompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.customPrompt)
         defaults.set(resolvedPromptOne, forKey: Keys.prompt)
         defaults.set(isSelectionHelperEnabled, forKey: Keys.selectionHelperEnabled)
     }
@@ -167,6 +173,8 @@ final class AppSettings: ObservableObject {
     func resetPromptTwo() {
         promptTwo = Self.defaultPromptTwo
     }
+
+    func resetCustomPrompt() { customPrompt = Self.defaultCustomPrompt }
 
     func setSelectionHelperEnabled(_ enabled: Bool) {
         isSelectionHelperEnabled = enabled

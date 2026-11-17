@@ -53,6 +53,15 @@ struct SettingsView: View {
                         reset: settings.resetPromptTwo
                     )
 
+                    promptEditor(
+                        title: "Default prompt for Custom",
+                        text: $settings.customPrompt,
+                        reset: settings.resetCustomPrompt
+                    )
+                    Text("Custom requests include this default prompt, your instruction, and the input text. Save settings to apply changes.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Text("The app always adds the JSON format instruction needed for two suggestions.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

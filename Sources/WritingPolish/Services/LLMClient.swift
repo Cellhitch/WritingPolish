@@ -9,6 +9,7 @@ struct LLMClient {
     private let apiKey: String
     private let promptOne: String
     private let promptTwo: String
+    private let defaultCustomPrompt: String
 
     init(settings: AppSettings) {
         endpoint = Self.normalizedChatCompletionsURL(
@@ -19,9 +20,10 @@ struct LLMClient {
         apiKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         promptOne = settings.resolvedPromptOne
         promptTwo = settings.resolvedPromptTwo
+        defaultCustomPrompt = settings.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    func improve(text: String) async throws -> [String] {
+    func improve(text: String, customPrompt: String? = nil) async throws -> [String] {
         guard !apiKey.isEmpty else {
             throw LLMError.missingAPIKey
         }
@@ -48,11 +50,11 @@ struct LLMClient {
             messages: [
                 .init(
                     role: "system",
-                    content: systemPrompt
+                    content: customPrompt == nil ? systemPrompt : customSystemPrompt
                 ),
                 .init(
                     role: "user",
-                    content: "Selected text:\n\(text)"
+                    content: customPrompt.map { "Additional instruction:\n\($0)\n\nInput text:\n\(text)" } ?? "Selected text:\n\(text)"
                 )
             ]
         )
@@ -107,6 +109,14 @@ struct LLMClient {
         \(promptTwo)
 
         Return exactly JSON in this shape: {"suggestions":["first improved sentence","second improved sentence"]}. Return no markdown, no prose, and exactly two suggestions.
+        """
+    }
+
+    private var customSystemPrompt: String {
+        """
+        Default instruction: \(defaultCustomPrompt)
+        Apply the additional instruction to the supplied text. Produce two useful alternatives.
+        Return exactly JSON in this shape: {"suggestions":["first result","second result"]}. Return no markdown or commentary.
         """
     }
 
