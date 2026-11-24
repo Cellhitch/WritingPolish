@@ -7,6 +7,8 @@ struct LLMClient {
     private let endpoint: URL
     private let model: String
     private let apiKey: String
+    private let profileName: String
+    private let isUsageLoggingEnabled: Bool
     private let promptOne: String
     private let promptTwo: String
     private let defaultCustomPrompt: String
@@ -18,6 +20,8 @@ struct LLMClient {
             ?? URL(string: "https://api.openai.com/v1/chat/completions")!
         model = settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
         apiKey = settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        profileName = settings.activeProfileName
+        isUsageLoggingEnabled = settings.isUsageLoggingEnabled
         promptOne = settings.resolvedPromptOne
         promptTwo = settings.resolvedPromptTwo
         defaultCustomPrompt = settings.customPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -80,6 +84,17 @@ struct LLMClient {
         Self.logger.info("LLM response ok status=\(httpResponse.statusCode) body_len=\(data.count)")
 
         let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        if isUsageLoggingEnabled {
+            UsageLogger.record(
+                profile: profileName,
+                model: model,
+                action: customPrompt == nil ? "improve" : "custom",
+                inputChars: text.count,
+                promptTokens: completion.usage?.promptTokens,
+                completionTokens: completion.usage?.completionTokens,
+                totalTokens: completion.usage?.totalTokens
+            )
+        }
         guard let content = completion.choices.first?.message.content else {
             Self.logger.error("LLM empty content choices=\(completion.choices.count)")
             throw LLMError.emptyResponse
@@ -151,6 +166,17 @@ struct LLMClient {
         Self.logger.info("LLM quick action ok status=\(httpResponse.statusCode) body_len=\(data.count)")
 
         let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        if isUsageLoggingEnabled {
+            UsageLogger.record(
+                profile: profileName,
+                model: model,
+                action: "quick_action",
+                inputChars: text.count,
+                promptTokens: completion.usage?.promptTokens,
+                completionTokens: completion.usage?.completionTokens,
+                totalTokens: completion.usage?.totalTokens
+            )
+        }
         guard let content = completion.choices.first?.message.content
             .trimmingCharacters(in: .whitespacesAndNewlines),
               !content.isEmpty else {
@@ -383,7 +409,20 @@ private struct ChatCompletionResponse: Decodable {
         let message: Message
     }
 
+    struct Usage: Decodable {
+        let promptTokens: Int?
+        let completionTokens: Int?
+        let totalTokens: Int?
+
+        enum CodingKeys: String, CodingKey {
+            case promptTokens = "prompt_tokens"
+            case completionTokens = "completion_tokens"
+            case totalTokens = "total_tokens"
+        }
+    }
+
     let choices: [Choice]
+    let usage: Usage?
 }
 
 private struct SuggestionObject: Decodable {

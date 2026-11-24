@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct SettingsView: View {
@@ -10,6 +11,7 @@ struct SettingsView: View {
     @State private var statusMessage: String?
     @State private var statusIsError = false
     @State private var isTestingConnection = false
+    @State private var usageSummary = UsageSummary()
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -82,6 +84,32 @@ struct SettingsView: View {
             }
 
             Toggle("Selection helper", isOn: $settings.isSelectionHelperEnabled)
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 10) {
+                    Toggle("Log token usage locally", isOn: $settings.isUsageLoggingEnabled)
+                    Spacer()
+                    if usageSummary.totalCalls > 0 {
+                        Button("Reveal") {
+                            NSWorkspace.shared.activateFileViewerSelecting([UsageLogger.logFileURL])
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+
+                        Button("Clear") {
+                            UsageLogger.clear()
+                            usageSummary = UsageSummary()
+                        }
+                        .buttonStyle(.borderless)
+                        .controlSize(.small)
+                    }
+                }
+                if settings.isUsageLoggingEnabled || usageSummary.totalCalls > 0 {
+                    Text("Today: \(usageSummary.todayCalls) calls (\(usageSummary.todayTokens) tokens)  •  Yesterday: \(usageSummary.yesterdayCalls) calls (\(usageSummary.yesterdayTokens) tokens)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
 
             HStack(spacing: 10) {
                 Label(
@@ -164,6 +192,7 @@ struct SettingsView: View {
         .onAppear {
             permissionController.refresh()
             inputMonitoringController.refresh()
+            usageSummary = UsageLogger.summary()
         }
     }
 

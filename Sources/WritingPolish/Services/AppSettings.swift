@@ -22,6 +22,7 @@ final class AppSettings: ObservableObject {
         static let quickActionName = "llm.quickAction.name"
         static let quickActionPrompt = "llm.quickAction.prompt"
         static let selectionHelperEnabled = "selectionHelper.enabled"
+        static let usageLoggingEnabled = "usageLogging.enabled"
     }
 
     static let defaultPromptOne = """
@@ -52,6 +53,9 @@ final class AppSettings: ObservableObject {
     @Published var quickActionName: String
     @Published var quickActionPrompt: String
     @Published var isSelectionHelperEnabled: Bool
+    @Published var isUsageLoggingEnabled: Bool {
+        didSet { defaults.set(isUsageLoggingEnabled, forKey: Keys.usageLoggingEnabled) }
+    }
 
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -87,6 +91,11 @@ final class AppSettings: ObservableObject {
             isSelectionHelperEnabled = true
         } else {
             isSelectionHelperEnabled = defaults.bool(forKey: Keys.selectionHelperEnabled)
+        }
+        if defaults.object(forKey: Keys.usageLoggingEnabled) == nil {
+            isUsageLoggingEnabled = true
+        } else {
+            isUsageLoggingEnabled = defaults.bool(forKey: Keys.usageLoggingEnabled)
         }
     }
 
@@ -143,6 +152,7 @@ final class AppSettings: ObservableObject {
         defaults.set(resolvedQuickActionPrompt, forKey: Keys.quickActionPrompt)
         defaults.set(resolvedPromptOne, forKey: Keys.prompt)
         defaults.set(isSelectionHelperEnabled, forKey: Keys.selectionHelperEnabled)
+        defaults.set(isUsageLoggingEnabled, forKey: Keys.usageLoggingEnabled)
     }
 
     func validate() throws {
