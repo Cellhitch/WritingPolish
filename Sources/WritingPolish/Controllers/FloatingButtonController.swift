@@ -5,13 +5,16 @@ final class FloatingButtonController {
     var onImproveClick: ((SelectionContext) -> Void)?
     var onQuickReplaceClick: ((SelectionContext) -> Void)?
     var onCustomClick: ((SelectionContext) -> Void)?
+    var onQuickActionClick: ((SelectionContext) -> Void)?
 
     private let panel: NSPanel
+    private let model = FloatingButtonModel()
     private var context: SelectionContext?
 
     init() {
+        let initialWidth = 144 + model.quickActionPillWidth + 8
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 144, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: 48),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -25,6 +28,7 @@ final class FloatingButtonController {
 
         let hostingView = NSHostingView(
             rootView: FloatingButtonView(
+                model: model,
                 onImprove: { [weak self] in
                     self?.triggerImprove()
                 },
@@ -34,6 +38,10 @@ final class FloatingButtonController {
                 onCustom: { [weak self] in
                     guard let self, let context = self.context else { return }
                     self.onCustomClick?(context)
+                },
+                onQuickAction: { [weak self] in
+                    guard let self, let context = self.context else { return }
+                    self.onQuickActionClick?(context)
                 }
             )
         )
@@ -42,10 +50,24 @@ final class FloatingButtonController {
         panel.contentView = hostingView
     }
 
+    func setQuickActionTitle(_ title: String) {
+        let resolved = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let displayTitle = resolved.isEmpty ? AppSettings.defaultQuickActionName : resolved
+        model.quickActionTitle = displayTitle
+        model.quickActionPillWidth = Self.pillWidth(for: displayTitle)
+    }
+
+    private static func pillWidth(for title: String) -> CGFloat {
+        let textWidth = (title as NSString).size(
+            withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]
+        ).width
+        return min(max(ceil(textWidth) + 42, 72), 172)
+    }
+
     func show(for context: SelectionContext) {
         self.context = context
 
-        let size = NSSize(width: 144, height: 48)
+        let size = NSSize(width: 144 + model.quickActionPillWidth + 8, height: 48)
         let mouse = context.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.visibleFrame
             ?? NSScreen.main?.visibleFrame

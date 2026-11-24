@@ -62,6 +62,19 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
 
+                    Divider()
+
+                    labeledTextField("1-click button name", text: $settings.quickActionName)
+
+                    promptEditor(
+                        title: "Prompt for 1-click button",
+                        text: $settings.quickActionPrompt,
+                        reset: settings.resetQuickActionPrompt
+                    )
+                    Text("Clicking this button on the floating bar runs its prompt immediately on the selected text.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     Text("The app always adds the JSON format instruction needed for two suggestions.")
                         .font(.caption)
                         .foregroundStyle(.secondary)

@@ -6,9 +6,12 @@ struct ClipboardSnapshot {
 
     static func replace(on pasteboard: NSPasteboard, with text: String) -> ClipboardSnapshot {
         let items = (pasteboard.pasteboardItems ?? []).map { item in
-            Dictionary(uniqueKeysWithValues: item.types.compactMap { type in
-                item.data(forType: type).map { (type, $0) }
-            })
+            Dictionary(
+                item.types.compactMap { type in
+                    item.data(forType: type).map { (type, $0) }
+                },
+                uniquingKeysWith: { first, _ in first }
+            )
         }
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)

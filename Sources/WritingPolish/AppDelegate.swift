@@ -15,6 +15,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var helperMenuItem: NSMenuItem?
     private var permissionMenuItem: NSMenuItem?
     private var inputMonitoringMenuItem: NSMenuItem?
+    private var quickActionMenuItem: NSMenuItem?
     private var settingsWindowController: SettingsWindowController?
     private let floatingButtonController = FloatingButtonController()
     private let suggestionsPanelController = SuggestionsPanelController()
@@ -23,11 +24,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         qos: .userInitiated
     )
     private var currentTask: Task<Void, Never>?
+    private var lastPanelActionIsQuickAction = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.servicesProvider = self
         NSUpdateDynamicServices()
 
+        floatingButtonController.setQuickActionTitle(settings.resolvedQuickActionName)
         setupStatusItem()
         setupSelectionHandling()
 
@@ -117,6 +120,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         customItem.target = self
         menu.addItem(customItem)
 
+        let quickActionItem = NSMenuItem(
+            title: settings.resolvedQuickActionName,
+            action: #selector(quickActionFromMenu),
+            keyEquivalent: ""
+        )
+        quickActionItem.target = self
+        quickActionMenuItem = quickActionItem
+        menu.addItem(quickActionItem)
+
         let quickReplaceItem = NSMenuItem(
             title: "Quick Replace (Option 2)",
             action: #selector(quickReplaceFromMenu),
@@ -159,10 +171,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         floatingButtonController.onCustomClick = { [weak self] context in
             guard let self else { return }
+            self.lastPanelActionIsQuickAction = false
             self.floatingButtonController.hide()
             self.currentTask?.cancel()
             self.suggestionsPanelController.setAPIName(self.settings.activeProfileName)
             self.suggestionsPanelController.showCustomEntry(for: context)
+        }
+
+        floatingButtonController.onQuickActionClick = { [weak self] context in
+            self?.runQuickAction(context)
         }
 
         suggestionsPanelController.onUse = { [weak self] suggestion in
@@ -175,7 +192,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         suggestionsPanelController.onRetry = { [weak self] context in
-            self?.improve(context)
+            guard let self else { return }
+            if self.lastPanelActionIsQuickAction {
+                self.runQuickAction(context)
+            } else {
+                self.improve(context)
+            }
         }
 
         suggestionsPanelController.onCustom = { [weak self] context, input, prompt in
@@ -203,7 +225,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         suggestionsPanelController.onSwitchAPI = { [weak self] context in
             guard let self else { return }
             self.settings.switchToNextProfile()
-            self.improve(context)
+            if self.lastPanelActionIsQuickAction {
+                self.runQuickAction(context)
+            } else {
+                self.improve(context)
+            }
         }
         suggestionsPanelController.onOpenSettings = { [weak self] in
             self?.openSettingsWindow()
@@ -215,6 +241,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputMonitoringController.refresh()
         readinessMenuItem?.title = readinessTitle()
         helperMenuItem?.state = settings.isSelectionHelperEnabled ? .on : .off
+        quickActionMenuItem?.title = settings.resolvedQuickActionName
         permissionMenuItem?.state = permissionController.isTrusted ? .on : .off
         permissionMenuItem?.title = permissionController.isTrusted
             ? "Accessibility Permission Granted"
@@ -227,6 +254,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func improve(_ context: SelectionContext) {
+        lastPanelActionIsQuickAction = false
         floatingButtonController.hide()
         suggestionsPanelController.setAPIName(settings.activeProfileName)
         suggestionsPanelController.showLoading(for: context)
@@ -452,6 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func customFromMenu() {
+        lastPanelActionIsQuickAction = false
         floatingButtonController.hide()
         selectionMonitor.captureCurrentSelection { [weak self] captured in
             guard let self, let context = captured ?? self.makeFallbackContext(text: "") else { return }
@@ -461,8 +490,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc private func quickActionFromMenu() {
+        triggerFromManualEntry(mode: .quickAction)
+    }
+
     @objc private func quickReplaceFromMenu() {
         triggerFromManualEntry(mode: .quickReplace)
+    }
+
+    private func runQuickAction(_ context: SelectionContext) {
+        lastPanelActionIsQuickAction = true
+        floatingButtonController.hide()
+        let title = settings.resolvedQuickActionName
+        let prompt = settings.resolvedQuickActionPrompt
+        suggestionsPanelController.setAPIName(settings.activeProfileName)
+        suggestionsPanelController.showQuickActionLoading(title: title, for: context)
+
+        do {
+            try settings.validate()
+        } catch {
+            suggestionsPanelController.showError(error.localizedDescription)
+            openSettingsWindow()
+            return
+        }
+
+        currentTask?.cancel()
+        let client = LLMClient(settings: settings)
+        currentTask = Task {
+            do {
+                let result = try await withTimeout(seconds: 35) {
+                    try await client.runPrompt(
+                        text: context.text.trimmingCharacters(in: .whitespacesAndNewlines),
+                        prompt: prompt
+                    )
+                }
+                guard !Task.isCancelled else {
+                    return
+                }
+                await MainActor.run {
+                    suggestionsPanelController.showQuickActionResult(result, title: title)
+                }
+            } catch {
+                if isCancellation(error) {
+                    return
+                }
+                await MainActor.run {
+                    suggestionsPanelController.showError(error.localizedDescription)
+                }
+            }
+        }
     }
 
     /// Right-click Services: Improve Selection
@@ -486,6 +562,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private enum ManualEntryMode {
         case improve
         case quickReplace
+        case quickAction
     }
 
     private func handleService(
@@ -511,6 +588,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 improve(context)
             case .quickReplace:
                 quickReplace(context)
+            case .quickAction:
+                runQuickAction(context)
             }
             return
         }
@@ -572,6 +651,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.improve(context)
                 case .quickReplace:
                     self.quickReplace(context)
+                case .quickAction:
+                    self.runQuickAction(context)
                 }
                 return
             }
@@ -585,6 +666,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     self.improve(fallback)
                 case .quickReplace:
                     self.quickReplace(fallback)
+                case .quickAction:
+                    self.runQuickAction(fallback)
                 }
                 return
             }
@@ -649,7 +732,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 permissionController: permissionController,
                 inputMonitoringController: inputMonitoringController,
                 onSettingsSaved: { [weak self] in
-                    self?.selectionMonitor.refreshAfterSettingsChange()
+                    guard let self else { return }
+                    self.floatingButtonController.setQuickActionTitle(self.settings.resolvedQuickActionName)
+                    self.selectionMonitor.refreshAfterSettingsChange()
                 }
             )
         }

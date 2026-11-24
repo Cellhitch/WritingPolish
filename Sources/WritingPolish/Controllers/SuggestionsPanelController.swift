@@ -29,6 +29,7 @@ final class SuggestionPanelModel: ObservableObject {
     @Published var appName: String = ""
     @Published var apiName: String = ""
     @Published var isLoading: Bool = false
+    @Published var loadingMessage: String = "Improving selected text..."
     @Published var suggestions: [String] = []
     @Published var errorMessage: String?
     @Published var panelSize: CGSize = SuggestionsPanelController.Layout.loadingSize
@@ -39,6 +40,9 @@ final class SuggestionPanelModel: ObservableObject {
     @Published var customResults: [String] = []
     @Published var customLoading = false
     @Published var customError: String?
+    @Published var quickActionMode = false
+    @Published var quickActionTitle = ""
+    @Published var quickActionResult: String?
 }
 
 final class SuggestionsPanelController {
@@ -121,6 +125,7 @@ final class SuggestionsPanelController {
         model.originalText = context.text
         model.appName = context.appName
         model.isLoading = true
+        model.loadingMessage = "Improving selected text..."
         model.suggestions = []
         model.errorMessage = nil
         model.selectedSuggestionIndex = nil
@@ -130,8 +135,31 @@ final class SuggestionsPanelController {
         model.customResults = []
         model.customLoading = false
         model.customError = nil
+        model.quickActionMode = false
+        model.quickActionTitle = ""
+        model.quickActionResult = nil
         model.panelSize = Layout.loadingSize
         showNearMouse(context.mouseLocation, size: model.panelSize)
+    }
+
+    func showQuickActionLoading(title: String, for context: SelectionContext) {
+        showLoading(for: context)
+        model.quickActionMode = true
+        model.quickActionTitle = title
+        model.loadingMessage = "Running \(title)..."
+    }
+
+    func showQuickActionResult(_ result: String, title: String) {
+        model.isLoading = false
+        model.errorMessage = nil
+        model.quickActionMode = true
+        model.quickActionTitle = title
+        model.quickActionResult = result
+
+        let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
+        model.panelSize = preferredPanelSize(for: [result], near: mouse)
+        showNearMouse(mouse, size: model.panelSize)
+        installKeyboardMonitor()
     }
 
     func showSuggestions(_ suggestions: [String]) {
@@ -190,17 +218,22 @@ final class SuggestionsPanelController {
     private func installKeyboardMonitor() {
         removeKeyboardMonitor()
         keyboardMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
-            guard let self, !model.suggestions.isEmpty, !model.customMode else {
+            guard let self, !model.customMode else {
+                return event
+            }
+
+            if event.keyCode == 53 {
+                close()
+                return nil
+            }
+
+            guard !model.quickActionMode, !model.suggestions.isEmpty else {
                 return event
             }
 
             let digits = CharacterSet.decimalDigits
             guard let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first,
                   digits.contains(scalar) else {
-                if event.keyCode == 53 {
-                    close()
-                    return nil
-                }
                 return event
             }
 

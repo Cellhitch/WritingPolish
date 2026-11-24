@@ -94,6 +94,73 @@ struct LLMClient {
         return Array(suggestions.prefix(2))
     }
 
+    func runPrompt(text: String, prompt: String) async throws -> String {
+        guard !apiKey.isEmpty else {
+            throw LLMError.missingAPIKey
+        }
+
+        guard !model.isEmpty else {
+            throw LLMError.missingModel
+        }
+
+        var request = URLRequest(url: endpoint)
+        request.httpMethod = "POST"
+        request.timeoutInterval = 60
+        request.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+
+        let isDeepSeek = endpoint.host?.contains("deepseek.com") == true
+        let maxTokens = max(1_000, Self.maxCompletionTokens(forInputCharacterCount: text.count))
+
+        let body = ChatCompletionRequest(
+            model: model,
+            temperature: 0.35,
+            maxTokens: maxTokens,
+            responseFormat: nil,
+            thinking: isDeepSeek ? .init(type: "disabled") : nil,
+            messages: [
+                .init(
+                    role: "system",
+                    content: prompt
+                ),
+                .init(
+                    role: "user",
+                    content: "Selected text:\n\(text)"
+                )
+            ]
+        )
+
+        request.httpBody = try JSONEncoder().encode(body)
+
+        Self.logger.info("LLM quick action start endpoint=\(self.endpoint.absoluteString, privacy: .public) model=\(self.model, privacy: .public) text_len=\(text.count) max_tokens=\(maxTokens)")
+
+        let session = Self.urlSession()
+        let (data, response) = try await session.data(for: request)
+
+        guard let httpResponse = response as? HTTPURLResponse else {
+            Self.logger.error("LLM invalid response (non-HTTP)")
+            throw LLMError.invalidResponse
+        }
+
+        guard (200..<300).contains(httpResponse.statusCode) else {
+            let message = String(data: data, encoding: .utf8) ?? "No response body."
+            Self.logger.error("LLM HTTP error status=\(httpResponse.statusCode) body_len=\(data.count)")
+            throw LLMError.httpStatus(httpResponse.statusCode, message.prefix(600).description)
+        }
+
+        Self.logger.info("LLM quick action ok status=\(httpResponse.statusCode) body_len=\(data.count)")
+
+        let completion = try JSONDecoder().decode(ChatCompletionResponse.self, from: data)
+        guard let content = completion.choices.first?.message.content
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !content.isEmpty else {
+            Self.logger.error("LLM quick action empty content choices=\(completion.choices.count)")
+            throw LLMError.emptyResult
+        }
+
+        return content
+    }
+
     func testConnection() async throws {
         _ = try await improve(text: "Please improve this short connection test sentence.")
     }
@@ -284,7 +351,7 @@ private struct ChatCompletionRequest: Encodable {
     let model: String
     let temperature: Double
     let maxTokens: Int
-    let responseFormat: ResponseFormat
+    let responseFormat: ResponseFormat?
     let thinking: Thinking?
     let messages: [Message]
 
@@ -336,6 +403,7 @@ enum LLMError: LocalizedError {
     case invalidResponse
     case httpStatus(Int, String)
     case emptyResponse
+    case emptyResult
     case invalidSuggestionFormat
 
     var errorDescription: String? {
@@ -350,6 +418,8 @@ enum LLMError: LocalizedError {
             return "The LLM service returned HTTP \(status): \(message)"
         case .emptyResponse:
             return "The LLM response did not include two suggestions."
+        case .emptyResult:
+            return "The LLM returned an empty response."
         case .invalidSuggestionFormat:
             return "The LLM response was incomplete or not valid JSON. Try selecting less text, or try again."
         }

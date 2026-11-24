@@ -26,7 +26,7 @@ struct SuggestionsPanelView: View {
                 HStack(spacing: 10) {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Improving selected text...")
+                    Text(model.loadingMessage)
                         .font(.callout)
                         .foregroundStyle(.secondary)
                 }
@@ -35,6 +35,16 @@ struct SuggestionsPanelView: View {
             } else if let errorMessage = model.errorMessage {
                 errorView(errorMessage)
                     .padding(12)
+            } else if model.quickActionMode, let result = model.quickActionResult {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 12) {
+                        Text(model.quickActionTitle)
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(Color(red: 0.04, green: 0.58, blue: 0.64))
+                        suggestionRow(index: 0, suggestion: result)
+                    }
+                    .padding(16)
+                }
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 12) {
@@ -48,7 +58,7 @@ struct SuggestionsPanelView: View {
                                     model.selectedSuggestionIndex = index
                                 }
                                 .buttonStyle(.bordered)
-                                .tint(model.selectedSuggestionIndex == index ? .teal : .secondary)
+                                .tint(!model.customMode && model.selectedSuggestionIndex == index ? .teal : .secondary)
                             }
                             Button("Custom") { model.customMode = true }
                                 .buttonStyle(.bordered)

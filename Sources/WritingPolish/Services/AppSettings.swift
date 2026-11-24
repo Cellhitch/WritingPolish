@@ -19,6 +19,8 @@ final class AppSettings: ObservableObject {
         static let promptOne = "llm.prompt.one"
         static let promptTwo = "llm.prompt.two"
         static let customPrompt = "llm.prompt.custom"
+        static let quickActionName = "llm.quickAction.name"
+        static let quickActionPrompt = "llm.quickAction.prompt"
         static let selectionHelperEnabled = "selectionHelper.enabled"
     }
 
@@ -32,6 +34,12 @@ final class AppSettings: ObservableObject {
 
     static let defaultCustomPrompt = "Follow the user's instruction for the supplied text, preserving its meaning unless instructed otherwise."
 
+    static let defaultQuickActionName = "Translate & Explain"
+
+    static let defaultQuickActionPrompt = """
+    Translate the selected text into clear, natural Chinese (or English if it is already in Chinese) and briefly explain any key nuances, idioms, or terms.
+    """
+
     private let defaults: UserDefaults
 
     @Published var profiles: [APIProfile]
@@ -41,6 +49,8 @@ final class AppSettings: ObservableObject {
     @Published var promptOne: String
     @Published var promptTwo: String
     @Published var customPrompt: String
+    @Published var quickActionName: String
+    @Published var quickActionPrompt: String
     @Published var isSelectionHelperEnabled: Bool
 
     init(defaults: UserDefaults = .standard) {
@@ -71,6 +81,8 @@ final class AppSettings: ObservableObject {
         promptTwo = defaults.string(forKey: Keys.promptTwo)
             ?? Self.defaultPromptTwo
         customPrompt = defaults.string(forKey: Keys.customPrompt) ?? Self.defaultCustomPrompt
+        quickActionName = defaults.string(forKey: Keys.quickActionName) ?? Self.defaultQuickActionName
+        quickActionPrompt = defaults.string(forKey: Keys.quickActionPrompt) ?? Self.defaultQuickActionPrompt
         if defaults.object(forKey: Keys.selectionHelperEnabled) == nil {
             isSelectionHelperEnabled = true
         } else {
@@ -127,6 +139,8 @@ final class AppSettings: ObservableObject {
         defaults.set(resolvedPromptOne, forKey: Keys.promptOne)
         defaults.set(resolvedPromptTwo, forKey: Keys.promptTwo)
         defaults.set(customPrompt.trimmingCharacters(in: .whitespacesAndNewlines), forKey: Keys.customPrompt)
+        defaults.set(resolvedQuickActionName, forKey: Keys.quickActionName)
+        defaults.set(resolvedQuickActionPrompt, forKey: Keys.quickActionPrompt)
         defaults.set(resolvedPromptOne, forKey: Keys.prompt)
         defaults.set(isSelectionHelperEnabled, forKey: Keys.selectionHelperEnabled)
     }
@@ -166,6 +180,16 @@ final class AppSettings: ObservableObject {
         return trimmed.isEmpty ? Self.defaultPromptTwo : trimmed
     }
 
+    var resolvedQuickActionName: String {
+        let trimmed = quickActionName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultQuickActionName : trimmed
+    }
+
+    var resolvedQuickActionPrompt: String {
+        let trimmed = quickActionPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? Self.defaultQuickActionPrompt : trimmed
+    }
+
     func resetPromptOne() {
         promptOne = Self.defaultPromptOne
     }
@@ -175,6 +199,10 @@ final class AppSettings: ObservableObject {
     }
 
     func resetCustomPrompt() { customPrompt = Self.defaultCustomPrompt }
+
+    func resetQuickActionPrompt() {
+        quickActionPrompt = Self.defaultQuickActionPrompt
+    }
 
     func setSelectionHelperEnabled(_ enabled: Bool) {
         isSelectionHelperEnabled = enabled
