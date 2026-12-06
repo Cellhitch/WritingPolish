@@ -12,9 +12,9 @@ final class FloatingButtonController {
     private var context: SelectionContext?
 
     init() {
-        let initialWidth = 144 + model.quickActionPillWidth + 8
+        let initialWidth = FloatingBarLayout.windowWidth(quickActionTitle: model.quickActionTitle)
         panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: 48),
+            contentRect: NSRect(x: 0, y: 0, width: initialWidth, height: FloatingBarLayout.windowHeight),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -54,20 +54,15 @@ final class FloatingButtonController {
         let resolved = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let displayTitle = resolved.isEmpty ? AppSettings.defaultQuickActionName : resolved
         model.quickActionTitle = displayTitle
-        model.quickActionPillWidth = Self.pillWidth(for: displayTitle)
-    }
-
-    private static func pillWidth(for title: String) -> CGFloat {
-        let textWidth = (title as NSString).size(
-            withAttributes: [.font: NSFont.systemFont(ofSize: 12, weight: .semibold)]
-        ).width
-        return min(max(ceil(textWidth) + 42, 72), 172)
     }
 
     func show(for context: SelectionContext) {
         self.context = context
 
-        let size = NSSize(width: 144 + model.quickActionPillWidth + 8, height: 48)
+        let size = NSSize(
+            width: FloatingBarLayout.windowWidth(quickActionTitle: model.quickActionTitle),
+            height: FloatingBarLayout.windowHeight
+        )
         let mouse = context.mouseLocation
         let screen = NSScreen.screens.first(where: { $0.frame.contains(mouse) })?.visibleFrame
             ?? NSScreen.main?.visibleFrame

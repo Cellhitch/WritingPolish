@@ -49,6 +49,9 @@ final class SuggestionsPanelController {
     enum Layout {
         static let width: CGFloat = 460
         static let minHeight: CGFloat = 230
+        static let minResultHeight: CGFloat = 340
+        static let resultChromeHeight: CGFloat = 260
+        static let contentHorizontalPadding: CGFloat = 32
         static let loadingSize = CGSize(width: width, height: 200)
         static let screenMargin: CGFloat = 16
     }
@@ -157,7 +160,7 @@ final class SuggestionsPanelController {
         model.quickActionResult = result
 
         let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
-        model.panelSize = preferredPanelSize(for: [result], near: mouse)
+        model.panelSize = preferredPanelSize(for: [result], original: model.originalText, near: mouse)
         showNearMouse(mouse, size: model.panelSize)
         installKeyboardMonitor()
     }
@@ -170,7 +173,7 @@ final class SuggestionsPanelController {
         model.selectedSuggestionIndex = visibleSuggestions.isEmpty ? nil : 0
 
         let mouse = context?.mouseLocation ?? NSEvent.mouseLocation
-        model.panelSize = preferredPanelSize(for: visibleSuggestions, near: mouse)
+        model.panelSize = preferredPanelSize(for: visibleSuggestions, original: model.originalText, near: mouse)
         showNearMouse(mouse, size: model.panelSize)
         installKeyboardMonitor()
     }
@@ -179,7 +182,7 @@ final class SuggestionsPanelController {
         showLoading(for: context)
         model.isLoading = false
         model.customMode = true
-        model.panelSize = preferredPanelSize(for: [], near: context.mouseLocation)
+        model.panelSize = preferredPanelSize(for: [], original: "", near: context.mouseLocation)
         showNearMouse(context.mouseLocation, size: model.panelSize)
     }
 
@@ -278,24 +281,34 @@ final class SuggestionsPanelController {
         panel.makeKeyAndOrderFront(nil)
     }
 
-    private func preferredPanelSize(for suggestions: [String], near mouse: NSPoint) -> CGSize {
+    private func preferredPanelSize(
+        for suggestions: [String],
+        original: String,
+        near mouse: NSPoint
+    ) -> CGSize {
         let screenHeight = visibleFrame(containing: mouse).height
         let maxHeight = max(Layout.minHeight, screenHeight - (Layout.screenMargin * 2))
-        let textWidth = Layout.width - 54
+        let textWidth = Layout.width - Layout.contentHorizontalPadding
 
-        let textHeight = suggestions.map { estimatedTextHeight($0, width: textWidth) }.max() ?? 0
-        let desiredHeight = max(420, 52 + textHeight + 180)
+        let trimmedOriginal = original.trimmingCharacters(in: .whitespacesAndNewlines)
+        let originalHeight = trimmedOriginal.isEmpty
+            ? 0
+            : estimatedTextHeight(trimmedOriginal, width: textWidth, font: Theme.serifFont(size: 14))
+        let suggestionHeight = suggestions
+            .map { estimatedTextHeight($0, width: textWidth, font: Theme.serifFont(size: 16.5)) }
+            .max() ?? 0
+        let desiredHeight = Layout.resultChromeHeight + originalHeight + suggestionHeight
 
         return CGSize(
             width: Layout.width,
-            height: min(max(ceil(desiredHeight), Layout.minHeight), maxHeight)
+            height: min(max(ceil(desiredHeight), Layout.minResultHeight), maxHeight)
         )
     }
 
     private func preferredPanelSize(forError message: String, near mouse: NSPoint) -> CGSize {
         let screenHeight = visibleFrame(containing: mouse).height
         let maxHeight = max(Layout.minHeight, screenHeight - (Layout.screenMargin * 2))
-        let desiredHeight = 82 + estimatedTextHeight(message, width: Layout.width - 64) + 42
+        let desiredHeight = 82 + estimatedTextHeight(message, width: Layout.width - 64, font: .systemFont(ofSize: 14)) + 42
 
         return CGSize(
             width: Layout.width,
@@ -309,10 +322,10 @@ final class SuggestionsPanelController {
             ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
     }
 
-    private func estimatedTextHeight(_ text: String, width: CGFloat) -> CGFloat {
+    private func estimatedTextHeight(_ text: String, width: CGFloat, font: NSFont) -> CGFloat {
         let attributed = NSAttributedString(
             string: text.isEmpty ? " " : text,
-            attributes: [.font: NSFont.systemFont(ofSize: 14)]
+            attributes: [.font: font]
         )
         let rect = attributed.boundingRect(
             with: NSSize(width: width, height: .greatestFiniteMagnitude),
