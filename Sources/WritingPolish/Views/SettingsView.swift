@@ -16,7 +16,7 @@ struct SettingsView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             Text("WritingPolish")
-                .font(.title2.weight(.semibold))
+                .font(.system(.title2, design: .rounded).weight(.bold))
 
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
@@ -189,6 +189,7 @@ struct SettingsView: View {
         }
         .padding(22)
         .frame(width: 560, height: 580)
+        .tint(Theme.accent)
         .onAppear {
             permissionController.refresh()
             inputMonitoringController.refresh()
