@@ -1,8 +1,39 @@
+import AppKit
 import SwiftUI
+
+enum FloatingBarLayout {
+    static let windowHeight: CGFloat = 52
+    static let barHeight: CGFloat = 38
+    static let outerPadding: CGFloat = 8
+    static let barPadding: CGFloat = 4
+    static let buttonSpacing: CGFloat = 2
+    static let buttonHeight: CGFloat = 30
+    static let horizontalPadding: CGFloat = 10
+    static let iconWidth: CGFloat = 14
+    static let iconGap: CGFloat = 6
+    static let maxLabelWidth: CGFloat = 120
+    static let labelFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+
+    static let polishLabel = "Polish"
+    static let quickLabel = "Quick"
+    static let askLabel = "Ask…"
+
+    static func buttonWidth(label: String) -> CGFloat {
+        let textWidth = (label as NSString).size(withAttributes: [.font: labelFont]).width
+        return horizontalPadding * 2 + iconWidth + iconGap + min(ceil(textWidth) + 2, maxLabelWidth)
+    }
+
+    static func windowWidth(quickActionTitle: String) -> CGFloat {
+        let widths = [polishLabel, quickLabel, askLabel, quickActionTitle].map(buttonWidth(label:))
+        return widths.reduce(0, +)
+            + buttonSpacing * 3
+            + barPadding * 2
+            + outerPadding * 2
+    }
+}
 
 final class FloatingButtonModel: ObservableObject {
     @Published var quickActionTitle: String = AppSettings.defaultQuickActionName
-    @Published var quickActionPillWidth: CGFloat = 136
 }
 
 struct FloatingButtonView: View {
@@ -14,106 +45,107 @@ struct FloatingButtonView: View {
     let onQuickAction: () -> Void
 
     var body: some View {
-        HStack(spacing: 0) {
-            sparkButton(
-                systemImage: "sparkle",
-                help: "Improve selected writing"
-            ) {
-                onImprove()
-            }
-
-            sparkButton(
+        HStack(spacing: FloatingBarLayout.buttonSpacing) {
+            barButton(
+                title: FloatingBarLayout.polishLabel,
+                systemImage: "sparkles",
+                isPrimary: true,
+                help: "Improve selected writing",
+                action: onImprove
+            )
+            barButton(
+                title: FloatingBarLayout.quickLabel,
                 systemImage: "bolt.fill",
-                help: "Quick replace with option 2"
-            ) {
-                onQuickReplace()
-            }
-            sparkButton(systemImage: "text.bubble", help: "Use a custom instruction") {
-                onCustom()
-            }
-            quickActionButton(title: model.quickActionTitle) {
-                onQuickAction()
-            }
+                isPrimary: false,
+                help: "Quick replace with option 2",
+                action: onQuickReplace
+            )
+            barButton(
+                title: FloatingBarLayout.askLabel,
+                systemImage: "bubble.left.fill",
+                isPrimary: false,
+                help: "Use a custom instruction",
+                action: onCustom
+            )
+            barButton(
+                title: model.quickActionTitle,
+                systemImage: "wand.and.stars",
+                isPrimary: false,
+                help: "\(model.quickActionTitle) (1-click)",
+                action: onQuickAction
+            )
         }
-        .frame(width: 144 + model.quickActionPillWidth + 8, height: 48, alignment: .leading)
+        .padding(FloatingBarLayout.barPadding)
+        .frame(height: FloatingBarLayout.barHeight)
+        .background(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .fill(Theme.paper)
+                .shadow(color: Theme.shadow, radius: 5, x: 0, y: 2)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                .stroke(Theme.line, lineWidth: 1)
+        )
+        .frame(
+            width: FloatingBarLayout.windowWidth(quickActionTitle: model.quickActionTitle),
+            height: FloatingBarLayout.windowHeight
+        )
         .background(Color.clear)
     }
 
-    private func quickActionButton(
+    private func barButton(
         title: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: "wand.and.stars")
-                    .font(.system(size: 12, weight: .bold))
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .foregroundStyle(.white)
-            .shadow(color: .black.opacity(0.16), radius: 1.5, x: 0, y: 1)
-            .padding(.horizontal, 11)
-            .frame(height: 30)
-            .background(
-                Capsule()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.08, green: 0.78, blue: 0.84).opacity(0.95),
-                                Color(red: 0.33, green: 0.86, blue: 0.55).opacity(0.92)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .shadow(color: Color(red: 0.04, green: 0.22, blue: 0.25).opacity(0.22), radius: 7, x: 0, y: 4)
-            )
-            .overlay(
-                Capsule()
-                    .stroke(.white.opacity(0.72), lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .help("\(title) (1-click)")
-        .frame(width: model.quickActionPillWidth + 8, height: 48, alignment: .leading)
-    }
-
-    private func sparkButton(
         systemImage: String,
+        isPrimary: Bool,
         help: String,
         action: @escaping () -> Void
     ) -> some View {
-        Button(action: action) {
-            ZStack {
-                Circle()
-                    .fill(
-                        LinearGradient(
-                            colors: [
-                                Color(red: 0.08, green: 0.78, blue: 0.84).opacity(0.95),
-                                Color(red: 0.33, green: 0.86, blue: 0.55).opacity(0.92)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-                    .frame(width: 30, height: 30)
-                    .shadow(color: Color(red: 0.04, green: 0.22, blue: 0.25).opacity(0.22), radius: 7, x: 0, y: 4)
+        BarButton(
+            title: title,
+            systemImage: systemImage,
+            isPrimary: isPrimary,
+            action: action
+        )
+        .help(help)
+    }
+}
 
+private struct BarButton: View {
+    let title: String
+    let systemImage: String
+    let isPrimary: Bool
+    let action: () -> Void
+
+    @State private var isHovering = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: FloatingBarLayout.iconGap) {
                 Image(systemName: systemImage)
-                    .font(.system(size: systemImage == "sparkle" ? 17 : 16, weight: .bold))
-                    .foregroundStyle(.white)
-                    .shadow(color: .black.opacity(0.16), radius: 1.5, x: 0, y: 1)
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: FloatingBarLayout.iconWidth)
+                Text(title)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
             }
-            .frame(width: 38, height: 38)
-            .overlay(
-                Circle()
-                    .stroke(.white.opacity(0.72), lineWidth: 1)
+            .foregroundStyle(isPrimary ? Theme.paper : Theme.ink.opacity(0.82))
+            .frame(
+                width: FloatingBarLayout.buttonWidth(label: title),
+                height: FloatingBarLayout.buttonHeight
             )
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(fill)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
         }
         .buttonStyle(.plain)
-        .help(help)
-        .frame(width: 48, height: 48)
+        .onHover { isHovering = $0 }
+    }
+
+    private var fill: Color {
+        if isPrimary { return Theme.ink }
+        return isHovering ? Theme.paperHover : Color.clear
     }
 }

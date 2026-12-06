@@ -50,10 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func setupStatusItem() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        item.button?.image = NSImage(
-            systemSymbolName: "text.badge.checkmark",
-            accessibilityDescription: "WritingPolish"
-        )
+        item.button?.image = Theme.menuBarImage()
         item.button?.imagePosition = .imageOnly
 
         let menu = NSMenu()
